@@ -118,6 +118,9 @@ services:
       # `dry-run` only lists what is due, `on` erases, `off` does nothing. Erasing cannot be undone:
       # read the list of a dry run before switching it on, and that needs Derek's yes.
       NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS: dry-run
+      # The same job also erases uploaded PDFs that no document has used for 7 days (fork patch 0016). Its own switch
+      # with the same three values, and its own yes from Derek.
+      NEXT_PRIVATE_ERASE_UNUSED_UPLOADS: dry-run
       NEXT_PRIVATE_SIGNING_TRANSPORT: local
       NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH: /opt/documenso/cert.p12
       # Documents are stored as bytes in Postgres (the upstream default). That

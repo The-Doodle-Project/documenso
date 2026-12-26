@@ -165,3 +165,7 @@ source is upstream at the commit in `fork/pins.env` with the patches in `fork/pa
   migration. A daily job erases a finished document 120 days after its sender deleted it, with its PDFs, recipients, fields and audit
   entries; a document nobody deleted is never touched. It waits while a recipient with an account was never emailed the PDF. Audit entries of
   drafts and pending documents go 120 days after the deletion. The delete dialogs and the signature disclosure say so. It starts as a dry run.
+- **A document is sealed once, and unused uploads are erased** (`fork/patches/0016-seal-once-and-unused-uploads.patch`). Image tag
+  `v2.23.1-tdp.5`. One database migration (one column). When the last two signers finished at the same moment, the document could be sealed
+  twice and everybody got the finished document twice. The daily erase job now also covers uploaded PDFs that no document has used for 7 days. It has its own switch
+  and ships as list only.
