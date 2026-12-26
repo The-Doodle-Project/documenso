@@ -1,4 +1,5 @@
 # CI for the fork. Five checks, each one required on main (branch protection).
+# `patches` also runs the tests of our patches (fork/test.sh), against a throwaway Postgres.
 # They run on Forgejo's runners (tdp-linux) and never build the image: a full image build takes about
 # 30 minutes and runs on doodlemanage (see image-build.yml). The repo is private on Forgejo, so a
 # pull_request trigger is fine here. Branch protection on main requires these five check names.
@@ -72,7 +73,18 @@ jobs:
             && (github.event.pull_request.head.repo.full_name != github.repository
                 || github.event.pull_request.flow != 0)) }}
     runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: 45
+    services:
+      # An empty throwaway database for fork/test.sh. Same major version as doodlessd.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: throwaway
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check patch checksums
@@ -97,6 +109,19 @@ jobs:
             git -C "$src" apply --check "$patch"
             git -C "$src" apply "$patch"
           done
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24 # as in the image
+      - name: Install the dependencies
+        run: |
+          cd "$RUNNER_TEMP/upstream"
+          npm ci --no-audit --no-fund
+          npx prisma generate --schema packages/prisma/schema.prisma
+      - name: Run the tests of the patches (none skipped, none missing)
+        env:
+          # The job is a container on its own network: the host is the name of the service.
+          NEXT_PRIVATE_DATABASE_URL: postgresql://postgres:throwaway@postgres:5432/postgres
+        run: fork/test.sh "$RUNNER_TEMP/upstream"
 
   patches-sandbox:
     <<: *patches

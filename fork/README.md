@@ -193,6 +193,24 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0017 — start and sealing checks
+
+- **`docker/start.sh`** starts the server only when every migration of its own version is applied. When `prisma migrate deploy` fails, it compares the
+  names in `packages/prisma/migrations` with `_prisma_migrations`. The comparison is for the way back: after a newer version failed to migrate, Prisma refuses
+  for every version (P3009), also for the old one whose schema is complete. Do not shorten it to "exit when the migration fails".
+- `deploy.sh` gives up when the container restarts for the third time, and asks `/api/health` before it reports success. `warning` (the signing certificate)
+  passes only when the version before said the same.
+- **After a failed migration** the old version runs, but no later version can migrate until the mark is gone. A failed migration without
+  `CONCURRENTLY` leaves nothing behind, so mark it with the image that failed, in the stack folder with that
+  image in `docker-compose.image.yml`: `docker compose -f docker-compose.yml -f docker-compose.azure-kv.yml -f docker-compose.image.yml run --rm --no-deps documenso
+  npx prisma migrate resolve --rolled-back <name> --schema ../../packages/prisma/schema.prisma`. Look at the schema first. It changes production, so ask Derek.
+- **`documenso.documents.unsealed`** counts pending documents that everybody signed, or somebody rejected, over 30 minutes ago. Alert: "A signed
+  document is not sealed". `seal-document-sweep` stops trying after 6 hours; after that only Reseal in the admin panel seals it.
+- `local.ts` logs a job that is given up as an error.
+- Tests: `docker/start.test.mjs`, `telemetry/key-measures.test.ts`, `jobs/client/local.test.ts`. **All unit and database tests of all patches:** `fork/test.sh <patched source>`
+  with an empty throwaway Postgres. CI runs it in the `patches` job and fails when a test is skipped or missing; raise the numbers in it when a patch adds tests.
+- `azure-key-vault.test.ts` failed about once in 16 runs, because it cut a zero off the end of the signature. That was the test, not the signer.
+
 ### 0016 — a document is sealed once, unused uploads are erased
 
 - **Sealing.** When the last two signers finish at the same moment, both requests queue a seal job. Upstream lets both run: the second one

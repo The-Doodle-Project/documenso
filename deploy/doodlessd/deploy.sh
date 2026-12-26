@@ -13,7 +13,8 @@
 #   3. Dump the database (pg_dumpall inside the db container) to $STACK_DIR/predeploy/, then delete old dumps.
 #   4. Save the stack's current compose files to $STACK_DIR/.rollback/.
 #   5. Copy the checked-in compose files into the stack and `up -d documenso`.
-#   6. Wait for the container to be healthy and to run the pulled image.
+#   6. Wait for the container to be healthy and to run the pulled image, then ask the app itself (/api/health).
+#      The image does not start its server when its migrations failed, so that ends here too.
 #
 # A rollback restores the old image. It does NOT undo database migrations that already ran. If the
 # new version migrated the schema, read its rollback note in fork/README.md. Restoring the dump from step 3 is the
@@ -73,13 +74,39 @@ compose() {
 }
 
 wait_healthy() { # wait_healthy <image id the container must run, or empty>
-  local want="$1" deadline=$((SECONDS + HEALTH_WAIT_SECONDS)) status have
+  local want="$1" deadline=$((SECONDS + HEALTH_WAIT_SECONDS)) status have restarts first
+  first="$(docker inspect -f '{{.RestartCount}}' "$APP" 2>/dev/null || echo 0)"
   while ((SECONDS < deadline)); do
     status="$(docker inspect -f '{{.State.Health.Status}}' "$APP" 2>/dev/null || echo missing)"
     have="$(docker inspect -f '{{.Image}}' "$APP" 2>/dev/null || true)"
     if [[ "$status" == healthy && ( -z "$want" || "$have" == "$want" ) ]]; then return 0; fi
+    # It stops at every start, for example because a migration failed. Waiting only makes the outage longer.
+    restarts="$(docker inspect -f '{{.RestartCount}}' "$APP" 2>/dev/null || echo 0)"
+    if ((restarts - first >= 3)); then echo "deploy: $APP keeps restarting" >&2; return 1; fi
     sleep 3
   done
+  return 1
+}
+
+# Docker's own check only sees that / answers, which needs neither the database nor the signing certificate. This asks the
+# app: ok, warning (the signing certificate cannot be used), error (no database), or nothing.
+app_health() {
+  docker exec "$APP" node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health',{signal:AbortSignal.timeout(10000)}).then(r=>r.json()).then(b=>console.log(b.status))" 2>/dev/null || true
+}
+
+app_is_ok() { # app_is_ok <answer of the version before>
+  local answer=""
+  for _ in 1 2 3; do
+    answer="$(app_health)"
+    [[ "$answer" == ok ]] && return 0
+    sleep 2
+  done
+  if [[ "$answer" == warning && "$1" == warning ]]; then
+    # Going back would not help, and a fix must stay deployable.
+    echo "deploy: WARNING: /api/health says 'warning', as before this deploy. Check the signing certificate." >&2
+    return 0
+  fi
+  echo "deploy: /api/health says '${answer:-nothing}', not 'ok'" >&2
   return 1
 }
 
@@ -126,6 +153,7 @@ rm -rf "$STACK_DIR/.rollback"; mkdir -p "$STACK_DIR/.rollback"
 for f in "${FILES[@]}"; do
   [[ -f "$STACK_DIR/$f" ]] && cp -a "$STACK_DIR/$f" "$STACK_DIR/.rollback/$f"
 done
+health_before="$(app_health)"
 had_running=0; docker inspect "$APP" >/dev/null 2>&1 && had_running=1
 
 rollback() {
@@ -153,10 +181,10 @@ compose config -q || { rollback; die "the compose files do not validate"; }
 compose up -d documenso || { rollback; die "docker compose up failed"; }
 
 # 6. Verify.
-if wait_healthy "$want_id"; then
+if wait_healthy "$want_id" && app_is_ok "$health_before"; then
   echo "$new_ref" > "$STACK_DIR/.deployed-image"
   echo "deploy: documenso is healthy on $new_ref"
 else
   rollback
-  die "documenso did not become healthy on $new_ref within ${HEALTH_WAIT_SECONDS}s"
+  die "documenso did not become healthy on $new_ref"
 fi

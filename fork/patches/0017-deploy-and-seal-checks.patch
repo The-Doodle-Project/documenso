@@ -1,0 +1,374 @@
+diff --git a/docker/start.sh b/docker/start.sh
+index d06145d..5f6bc24 100755
+--- a/docker/start.sh
++++ b/docker/start.sh
+@@ -28,7 +28,30 @@ printf "👥 Community: https://github.com/documenso/documenso\n\n"
+ export NEXT_PRIVATE_DIRECT_DATABASE_URL="${NEXT_PRIVATE_DIRECT_DATABASE_URL:-$NEXT_PRIVATE_DATABASE_URL}"
+ 
+ printf "🗄️  Running database migrations...\n"
+-npx prisma migrate deploy --schema ../../packages/prisma/schema.prisma
++
++# TDPdf fork: true when every migration this version brings is in the database.
++own_migrations_applied() {
++  names=""
++  for dir in ../../packages/prisma/migrations/*/; do
++    names="$names${names:+, }('$(basename "$dir")')"
++  done
++  printf '%s' "DO \$\$ BEGIN IF EXISTS (SELECT FROM (VALUES $names) AS own(name) WHERE name NOT IN (
++    SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
++  )) THEN RAISE EXCEPTION 'migrations are missing'; END IF; END \$\$;" |
++    npx prisma db execute --stdin --schema ../../packages/prisma/schema.prisma
++}
++
++# Never start on a schema that is not complete. After a rollback it is complete, but Prisma still refuses, because of the
++# failed migration of the newer version.
++if ! npx prisma migrate deploy --schema ../../packages/prisma/schema.prisma; then
++  if own_migrations_applied; then
++    printf "⚠️ Migrating failed, but this version has all of its own migrations, so it starts.\n" >&2
++  else
++    printf "❌ The database migrations failed. Not starting the server.\n" >&2
++    exit 1
++  fi
++fi
++
+ 
+ printf "🌟 Starting Documenso server...\n"
+ if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]; then
+diff --git a/docker/start.test.mjs b/docker/start.test.mjs
+new file mode 100644
+index 0000000..f1cdb4d
+--- /dev/null
++++ b/docker/start.test.mjs
+@@ -0,0 +1,87 @@
++// TDPdf fork: start.sh against a real Postgres, with a small schema of its own. RUN_DATABASE_TESTS=1 and
++// NEXT_PRIVATE_DATABASE_URL (a throwaway server), then: node --test docker/start.test.mjs
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { dirname, join } from 'node:path';
++import { test } from 'node:test';
++import { fileURLToPath } from 'node:url';
++
++const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
++const skip = process.env.RUN_DATABASE_TESTS !== '1';
++
++/** The folders start.sh sees in the image, with a server that only says that it was started. */
++const image = (t, migrations) => {
++  const root = mkdtempSync(join(tmpdir(), 'start-'));
++  t.after(() => rmSync(root, { recursive: true, force: true }));
++  mkdirSync(join(root, 'apps/remix/build/server'), { recursive: true });
++  mkdirSync(join(root, 'packages/prisma/migrations'), { recursive: true });
++  symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'));
++  cpSync(join(repo, 'docker/start.sh'), join(root, 'apps/remix/start.sh'));
++  writeFileSync(join(root, 'apps/remix/build/server/main.js'), "console.log('SERVER STARTED');");
++  writeFileSync(
++    join(root, 'packages/prisma/schema.prisma'),
++    'datasource db {\n provider = "postgresql"\n url = env("NEXT_PRIVATE_DATABASE_URL")\n directUrl = env("NEXT_PRIVATE_DIRECT_DATABASE_URL")\n}\n',
++  );
++  writeFileSync(join(root, 'packages/prisma/migrations/migration_lock.toml'), 'provider = "postgresql"\n');
++  for (const [name, sql] of Object.entries(migrations)) {
++    mkdirSync(join(root, 'packages/prisma/migrations', name));
++    writeFileSync(join(root, 'packages/prisma/migrations', name, 'migration.sql'), sql);
++  }
++  return join(root, 'apps/remix');
++};
++
++const freshDatabase = (name) => {
++  const url = new URL(process.env.NEXT_PRIVATE_DATABASE_URL);
++  const created = spawnSync('npx', ['prisma', 'db', 'execute', '--stdin', '--url', url.href], {
++    cwd: repo,
++    input: `CREATE DATABASE "${name}"`,
++    encoding: 'utf8',
++  });
++  assert.equal(created.status, 0, created.stderr);
++  url.pathname = `/${name}`;
++  return url.href;
++};
++
++const start = (cwd, url) => {
++  const env = { ...process.env, NEXT_PRIVATE_DATABASE_URL: url, NEXT_PRIVATE_DIRECT_DATABASE_URL: '' };
++  delete env.OTEL_EXPORTER_OTLP_ENDPOINT;
++  const run = spawnSync('sh', ['start.sh'], { cwd, env, encoding: 'utf8', timeout: 60_000 });
++  return { status: run.status, output: run.stdout + run.stderr, started: run.stdout.includes('SERVER STARTED') };
++};
++
++const ONE = { '20260101000000_one': 'CREATE TABLE "one" (id int);' };
++const BROKEN = { ...ONE, '20260102000000_two': 'CREATE TABLE "two" (id int); ALTER TABLE "missing" ADD COLUMN x int;' };
++const unique = (name) => `start_${name}_${Date.now()}`;
++
++test('starts when all migrations are applied, and again after a restart', { skip }, (t) => {
++  const url = freshDatabase(unique('ok'));
++  const app = image(t, ONE);
++  for (const run of [start(app, url), start(app, url)]) {
++    assert.equal(run.status, 0, run.output);
++    assert.ok(run.started, run.output);
++  }
++});
++
++test('does not start on a schema that lacks one of its own migrations', { skip }, (t) => {
++  const run = start(image(t, BROKEN), freshDatabase(unique('broken')));
++  assert.equal(run.started, false, run.output);
++  assert.notEqual(run.status, 0);
++});
++
++test('the previous version still starts after a newer one failed to migrate', { skip }, (t) => {
++  const url = freshDatabase(unique('rollback'));
++  const previous = image(t, ONE);
++  start(previous, url);
++  start(image(t, BROKEN), url);
++  const run = start(previous, url);
++  assert.ok(run.started, run.output);
++  assert.match(run.output, /has all of its own migrations/);
++});
++
++test('does not start when the database cannot be reached', { skip }, (t) => {
++  const run = start(image(t, ONE), 'postgresql://nobody:x@127.0.0.1:1/none');
++  assert.equal(run.started, false, run.output);
++  assert.notEqual(run.status, 0);
++});
+diff --git a/packages/lib/jobs/client/local.test.ts b/packages/lib/jobs/client/local.test.ts
+new file mode 100644
+index 0000000..ffffec1
+--- /dev/null
++++ b/packages/lib/jobs/client/local.test.ts
+@@ -0,0 +1,58 @@
++import { prisma } from '@documenso/prisma';
++import type { Context } from 'hono';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++import { sign } from '../../server-only/crypto/sign';
++import { LocalJobProvider } from './local';
++
++/**
++ * TDPdf fork, patch 0017. Needs a throwaway migrated Postgres in NEXT_PRIVATE_DATABASE_URL, so it only runs with
++ * RUN_DATABASE_TESTS=1. Never point it at real data.
++ */
++describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('a job that fails', () => {
++  afterEach(() => vi.restoreAllMocks());
++
++  const run = async (retried: number) => {
++    const provider = LocalJobProvider.getInstance();
++    provider.defineJob({
++      id: 'test.fails',
++      name: 'Fails',
++      version: '1.0.0',
++      trigger: { name: 'test.fails' },
++      handler: async () => await Promise.reject(new Error('no key')),
++    });
++
++    const job = await prisma.backgroundJob.create({
++      data: { jobId: 'test.fails', name: 'Fails', version: '1.0.0', payload: {}, retried, maxRetries: 3 },
++    });
++    const body = { name: 'test.fails', payload: {} };
++    const headers: Record<string, string> = { 'x-job-id': job.id, 'x-job-signature': sign(body) };
++
++    vi.spyOn(console, 'log').mockImplementation(() => undefined);
++    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response()));
++    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
++
++    await provider.getApiHandler()({
++      req: { method: 'POST', header: (name: string) => headers[name], json: async () => body },
++      text: (text: string, status: number) => new Response(text, { status }),
++    } as unknown as Context);
++    vi.unstubAllGlobals();
++
++    return { errors, ...(await prisma.backgroundJob.findUniqueOrThrow({ where: { id: job.id } })) };
++  };
++
++  it('is an error in the log once it is given up', async () => {
++    const { errors, status, id } = await run(3);
++
++    expect(status).toBe('FAILED');
++    expect(errors).toHaveBeenCalledTimes(1);
++    expect(String(errors.mock.calls[0][0])).toContain(`test.fails (${id}) given up`);
++  });
++
++  it('is no error while it is tried again', async () => {
++    const { errors, status } = await run(0);
++
++    expect(status).toBe('PENDING');
++    expect(errors).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/lib/jobs/client/local.ts b/packages/lib/jobs/client/local.ts
+index 4ad9ab6..abd35c8 100644
+--- a/packages/lib/jobs/client/local.ts
++++ b/packages/lib/jobs/client/local.ts
+@@ -318,6 +318,9 @@ export class LocalJobProvider extends BaseJobProvider {
+           backgroundJob.retried >= backgroundJob.maxRetries && !(error instanceof BackgroundTaskFailedError);
+ 
+         if (taskHasExceededRetries || jobHasExceededRetries) {
++          // TDPdf fork: nobody tries again, so this one is an error in the log.
++          console.error(`[JOBS]: Job ${options.name} (${jobId}) given up`, error);
++
+           backgroundJob = await prisma.backgroundJob.update({
+             where: {
+               id: jobId,
+diff --git a/packages/lib/server-only/telemetry/key-measures.test.ts b/packages/lib/server-only/telemetry/key-measures.test.ts
+new file mode 100644
+index 0000000..4f8bbee
+--- /dev/null
++++ b/packages/lib/server-only/telemetry/key-measures.test.ts
+@@ -0,0 +1,99 @@
++import { prisma } from '@documenso/prisma';
++import { seedPendingDocument } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { DocumentStatus, RecipientRole, SigningStatus } from '@prisma/client';
++import { DateTime } from 'luxon';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { registerKeyMeasures } from './key-measures';
++
++vi.mock('../../jobs/client', () => ({ jobs: { triggerJob: vi.fn() } }));
++
++/**
++ * TDPdf fork, patch 0017. Needs a throwaway migrated Postgres in NEXT_PRIVATE_DATABASE_URL, so it only runs with
++ * RUN_DATABASE_TESTS=1. Never point it at real data.
++ */
++describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('documents that everybody signed and nobody sealed', () => {
++  const state = globalThis as { __tdpdfKeyMeasures?: unknown };
++  const gauges = new Map<string, () => Promise<number | null>>();
++  const minutesAgo = (minutes: number) => DateTime.now().minus({ minutes }).toJSDate();
++  const unsealed = async () => await gauges.get('documenso.documents.unsealed')?.();
++
++  beforeEach(async () => {
++    state.__tdpdfKeyMeasures = {
++      count: vi.fn(),
++      gauge: (name: string, _unit: string, read: () => Promise<number | null>) => void gauges.set(name, read),
++    };
++    registerKeyMeasures();
++    // Nothing the tests before this one left may count.
++    await prisma.envelope.updateMany({ data: { deletedAt: new Date() } });
++  });
++
++  afterEach(() => {
++    state.__tdpdfKeyMeasures = undefined;
++    gauges.clear();
++  });
++
++  const seed = async (recipients: { status: SigningStatus; minutes?: number; role?: RecipientRole }[]) => {
++    const { user, team } = await seedUser();
++    const envelope = await seedPendingDocument(
++      user,
++      team.id,
++      recipients.map((_, index) => `signer${index}@example.org`),
++    );
++    const rows = await prisma.recipient.findMany({ where: { envelopeId: envelope.id }, orderBy: { id: 'asc' } });
++
++    for (const [index, { status, minutes, role }] of recipients.entries()) {
++      await prisma.recipient.update({
++        where: { id: rows[index].id },
++        data: { signingStatus: status, signedAt: minutes === undefined ? null : minutesAgo(minutes), role },
++      });
++    }
++
++    return envelope;
++  };
++
++  it('counts one, however long ago it was signed', async () => {
++    await seed([{ status: SigningStatus.SIGNED, minutes: 31 }]);
++    expect(await unsealed()).toBe(1);
++
++    // The sweep has stopped trying by then.
++    await seed([{ status: SigningStatus.SIGNED, minutes: 60 * 24 * 30 }]);
++    expect(await unsealed()).toBe(2);
++  });
++
++  it('counts a rejected one, although others never signed', async () => {
++    await seed([{ status: SigningStatus.REJECTED, minutes: 45 }, { status: SigningStatus.NOT_SIGNED }]);
++    expect(await unsealed()).toBe(1);
++  });
++
++  it('does not wait for somebody who only gets a copy', async () => {
++    await seed([
++      { status: SigningStatus.SIGNED, minutes: 45 },
++      { status: SigningStatus.NOT_SIGNED, role: RecipientRole.CC },
++    ]);
++    expect(await unsealed()).toBe(1);
++  });
++
++  it('counts one that everybody only gets a copy of', async () => {
++    const envelope = await seed([{ status: SigningStatus.NOT_SIGNED, role: RecipientRole.CC }]);
++    expect(await unsealed()).toBe(0);
++
++    await prisma.$executeRaw`UPDATE "Envelope" SET "updatedAt" = ${minutesAgo(45)} WHERE "id" = ${envelope.id}`;
++    expect(await unsealed()).toBe(1);
++  });
++
++  it('leaves out what is still in time, waits for a signer, is sealed or is deleted', async () => {
++    await seed([
++      { status: SigningStatus.SIGNED, minutes: 90 },
++      { status: SigningStatus.SIGNED, minutes: 5 },
++    ]);
++    await seed([{ status: SigningStatus.SIGNED, minutes: 90 }, { status: SigningStatus.NOT_SIGNED }]);
++    const sealed = await seed([{ status: SigningStatus.SIGNED, minutes: 90 }]);
++    await prisma.envelope.update({ where: { id: sealed.id }, data: { status: DocumentStatus.COMPLETED } });
++    const deleted = await seed([{ status: SigningStatus.SIGNED, minutes: 90 }]);
++    await prisma.envelope.update({ where: { id: deleted.id }, data: { deletedAt: new Date() } });
++
++    expect(await unsealed()).toBe(0);
++  });
++});
+diff --git a/packages/lib/server-only/telemetry/key-measures.ts b/packages/lib/server-only/telemetry/key-measures.ts
+index d1dc6e1..bc06599 100644
+--- a/packages/lib/server-only/telemetry/key-measures.ts
++++ b/packages/lib/server-only/telemetry/key-measures.ts
+@@ -12,6 +12,7 @@ import { getCertificateExpiry } from '../cert/cert-status';
+ /** TDPdf fork: registers the gauges, which are read once per export (60 s). See `utils/key-measures.ts`. */
+ export const registerKeyMeasures = () => {
+   gaugeMeasure('documenso.documents.stuck', '{document}', countStuckDocuments);
++  gaugeMeasure('documenso.documents.unsealed', '{document}', countUnsealedDocuments);
+   gaugeMeasure('documenso.cert.not_after', 's', getCertificateExpiry);
+   gaugeMeasure('documenso.erase.last_success', 's', getLastEraseRun);
+ };
+@@ -34,6 +35,35 @@ const countStuckDocuments = async () =>
+     },
+   });
+ 
++/**
++ * Documents that are ready to be sealed for more than 30 minutes and are not: nobody gets the finished PDF. Sealing takes
++ * seconds, and `seal-document-sweep` tries again after 15 minutes. It stops after 6 hours, this does not.
++ */
++const countUnsealedDocuments = async () => {
++  const halfAnHourAgo = DateTime.now().minus({ minutes: 30 }).toJSDate();
++
++  return await prisma.envelope.count({
++    where: {
++      type: EnvelopeType.DOCUMENT,
++      status: DocumentStatus.PENDING,
++      deletedAt: null,
++      recipients: { some: {}, none: { signedAt: { gt: halfAnHourAgo } } },
++      AND: {
++        // When everybody only gets a copy, nobody has a time of signing.
++        OR: [{ recipients: { some: { signedAt: { not: null } } } }, { updatedAt: { lt: halfAnHourAgo } }],
++      },
++      OR: [
++        { recipients: { some: { signingStatus: SigningStatus.REJECTED } } },
++        {
++          recipients: {
++            none: { signingStatus: { not: SigningStatus.SIGNED }, role: { not: RecipientRole.CC } },
++          },
++        },
++      ],
++    },
++  });
++};
++
+ /**
+  * When the daily erase job last left nothing undone. Off, failures, and a dry run with documents due do not count. Read
+  * from the database, so a restart does not hide a job that stopped. Before the first time it is when this was installed.
+diff --git a/packages/signing/transports/azure-key-vault.test.ts b/packages/signing/transports/azure-key-vault.test.ts
+index 4217c09..eb374ee 100644
+--- a/packages/signing/transports/azure-key-vault.test.ts
++++ b/packages/signing/transports/azure-key-vault.test.ts
+@@ -174,7 +174,8 @@ describe('AzureKeyVaultSigner', () => {
+       Buffer.from(bytes.subarray(start1, start1 + length1)),
+       Buffer.from(bytes.subarray(start2, start2 + length2)),
+     ]);
+-    const hexContents = text.slice(start1 + length1 + 1, start2 - 1).replace(/0+$/, '');
++    // The zeros behind the CMS are padding. Leave them: the CMS says how long it is, and it can end in a zero itself.
++    const hexContents = text.slice(start1 + length1 + 1, start2 - 1);
+ 
+     const contentInfo = new pkijs.ContentInfo({ schema: asn1js.fromBER(Buffer.from(hexContents, 'hex')).result });
+     const signedData = new pkijs.SignedData({ schema: contentInfo.content });
