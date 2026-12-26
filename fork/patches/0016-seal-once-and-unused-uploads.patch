@@ -1,0 +1,1082 @@
+diff --git a/packages/lib/constants/retention.ts b/packages/lib/constants/retention.ts
+index fc6e644..3588b9d 100644
+--- a/packages/lib/constants/retention.ts
++++ b/packages/lib/constants/retention.ts
+@@ -6,11 +6,14 @@ export const ERASE_DELETED_AFTER_DAYS = 120;
+ /** The longest a backup can still hold an erased document (backup/README.md in the fork). */
+ export const BACKUP_RETENTION_DAYS = 90;
+ 
+-export type EraseDeletedMode = 'off' | 'dry-run' | 'on';
++/** An uploaded PDF that no document uses (patch 0016). Long enough for somebody to come back to an open page. */
++export const ERASE_UNUSED_UPLOADS_AFTER_DAYS = 7;
++
++export type EraseMode = 'off' | 'dry-run' | 'on';
+ 
+ /** Only the exact word `on` erases. Unset or misspelled only lists. */
+-export const getEraseDeletedMode = (): EraseDeletedMode => {
+-  const value = env('NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS');
++const toEraseMode = (value: string | undefined): EraseMode => (value === 'on' || value === 'off' ? value : 'dry-run');
++
++export const getEraseDeletedMode = () => toEraseMode(env('NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS'));
+ 
+-  return value === 'on' || value === 'off' ? value : 'dry-run';
+-};
++export const getEraseUnusedUploadsMode = () => toEraseMode(env('NEXT_PRIVATE_ERASE_UNUSED_UPLOADS'));
+diff --git a/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts b/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
+index 62bc1cb..e82cdbf 100644
+--- a/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
++++ b/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
+@@ -1,16 +1,30 @@
+-import { getEraseDeletedMode } from '../../../constants/retention';
++import { getEraseDeletedMode, getEraseUnusedUploadsMode } from '../../../constants/retention';
+ import { eraseDeletedDocuments } from '../../../server-only/document/erase-deleted-documents';
++import { eraseUnusedUploads } from '../../../server-only/document-data/erase-unused-uploads';
+ import type { JobRunIO } from '../../client/_internal/job';
+ import { ERASE_COMPLETE_TASK, type TEraseDeletedDocumentsJobDefinition } from './erase-deleted-documents';
+ 
+ const MAX_DOCUMENTS_PER_RUN = 50;
++const MAX_UPLOADS_PER_RUN = 50;
+ 
+ export const run = async ({ io }: { payload: TEraseDeletedDocumentsJobDefinition; io: JobRunIO }) => {
++  const areDocumentsDone = await runDocuments(io);
++  const areUploadsDone = await runUploads(io);
++
++  // Failing the job would make the runner try again at once, each time with the next batch, past the limit. So the job
++  // succeeds, and the alert reads this task instead. Failed documents are tried again tomorrow.
++  if (areDocumentsDone && areUploadsDone) {
++    // eslint-disable-next-line @typescript-eslint/require-await
++    await io.runTask(ERASE_COMPLETE_TASK, async () => null);
++  }
++};
++
++const runDocuments = async (io: JobRunIO) => {
+   const mode = getEraseDeletedMode();
+ 
+   if (mode === 'off') {
+     io.logger.info('[erase-deleted] mode=off');
+-    return;
++    return false;
+   }
+ 
+   const { isComplete } = await eraseDeletedDocuments({
+@@ -20,10 +34,31 @@ export const run = async ({ io }: { payload: TEraseDeletedDocumentsJobDefinition
+     log: (line) => io.logger.info(`[erase-deleted] ${line}`),
+   });
+ 
+-  // Failing the job would make the runner try again at once, each time with the next batch, past the limit. So the job
+-  // succeeds, and the alert reads this task instead. Failed documents are tried again tomorrow.
+-  if (isComplete) {
+-    // eslint-disable-next-line @typescript-eslint/require-await
+-    await io.runTask(ERASE_COMPLETE_TASK, async () => null);
++  return isComplete;
++};
++
++/** Has its own switch: a yes to erasing deleted documents is not a yes to this, nor the other way round. */
++const runUploads = async (io: JobRunIO) => {
++  const mode = getEraseUnusedUploadsMode();
++
++  if (mode === 'off') {
++    io.logger.info('[erase-uploads] mode=off');
++    return true;
++  }
++
++  try {
++    const { isComplete } = await eraseUnusedUploads({
++      now: new Date(),
++      mode,
++      limit: MAX_UPLOADS_PER_RUN,
++      log: (line) => io.logger.info(`[erase-uploads] ${line}`),
++    });
++
++    return isComplete;
++  } catch (err) {
++    // Not thrown, because the runner would then erase the next batch of documents at once.
++    io.logger.error(`[erase-uploads] failed: ${err instanceof Error ? err.name : 'unknown error'}`);
++
++    return false;
+   }
+ };
+diff --git a/packages/lib/jobs/definitions/internal/seal-document-sweep.handler.ts b/packages/lib/jobs/definitions/internal/seal-document-sweep.handler.ts
+index 181ecbb..a3d7805 100644
+--- a/packages/lib/jobs/definitions/internal/seal-document-sweep.handler.ts
++++ b/packages/lib/jobs/definitions/internal/seal-document-sweep.handler.ts
+@@ -95,6 +95,8 @@ export const run = async ({ io }: { payload: TSealDocumentSweepJobDefinition; io
+         payload: {
+           documentId,
+           isResealing: true,
++          // It may have been sealed since it was listed.
++          onlyIfPending: true,
+         },
+       });
+     }),
+diff --git a/packages/lib/jobs/definitions/internal/seal-document.handler.ts b/packages/lib/jobs/definitions/internal/seal-document.handler.ts
+index 1eb5fed..02dc94d 100644
+--- a/packages/lib/jobs/definitions/internal/seal-document.handler.ts
++++ b/packages/lib/jobs/definitions/internal/seal-document.handler.ts
+@@ -15,6 +15,8 @@ import { nanoid } from 'nanoid';
+ import { NEXT_PRIVATE_USE_PLAYWRIGHT_PDF } from '../../../constants/app';
+ import { AppError, AppErrorCode } from '../../../errors/app-error';
+ import { loadContentImages } from '../../../server-only/data-content/load-content-images';
++import { deleteDocumentDataIfUnused } from '../../../server-only/document-data/delete-document-data-if-unused';
++import { lockEnvelope } from '../../../server-only/envelope/lock-envelope';
+ import { getAuditLogsPdf } from '../../../server-only/htmltopdf/get-audit-logs-pdf';
+ import { getCertificatePdf } from '../../../server-only/htmltopdf/get-certificate-pdf';
+ import { insertFieldInPDFV1 } from '../../../server-only/pdf/insert-field-in-pdf-v1';
+@@ -38,9 +40,14 @@ import type { JobRunIO } from '../../client/_internal/job';
+ import type { TSealDocumentJobDefinition } from './seal-document';
+ 
+ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition; io: JobRunIO }) => {
+-  const { documentId, sendEmail = true, isResealing = false, requestMetadata } = payload;
++  const { documentId, sendEmail = true, isResealing = false, onlyIfPending = false, requestMetadata } = payload;
+ 
+-  const { envelopeId, envelopeStatus, isRejected } = await io.runTask('seal-document', async () => {
++  // Several jobs can run for one document: two signers finishing at the same moment queue one each. Only one may seal
++  // it. This is remembered with the job, so that a repeated job can tell its own seal from that of another one.
++  // eslint-disable-next-line @typescript-eslint/require-await
++  const transactionId = await io.runTask('seal-transaction-id', async () => nanoid());
++
++  const { envelopeId, envelopeStatus, isRejected, isSealedByOther } = await io.runTask('seal-document', async () => {
+     const envelope = await prisma.envelope.findFirstOrThrow({
+       where: {
+         type: EnvelopeType.DOCUMENT,
+@@ -74,6 +81,16 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+       },
+     });
+ 
++    if (isDocumentCompleted(envelope.status) && (!isResealing || onlyIfPending)) {
++      return {
++        envelopeId: envelope.id,
++        // It was pending when this job was queued. Whether to send the mails depends on that.
++        envelopeStatus: DocumentStatus.PENDING,
++        isRejected: envelope.status === DocumentStatus.REJECTED,
++        isSealedByOther: !(await isSealedBy(envelope.id, transactionId)),
++      };
++    }
++
+     if (envelope.envelopeItems.length === 0) {
+       throw new Error('At least one envelope item required');
+     }
+@@ -161,7 +178,7 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+       requestMetadata,
+       user: null,
+       data: {
+-        transactionId: nanoid(),
++        transactionId,
+         ...(isRejected ? { isRejected: true, rejectionReason: rejectionReason } : {}),
+       },
+     });
+@@ -192,6 +209,7 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+         envelopeId: envelope.id,
+         envelopeStatus: envelope.status,
+         isRejected,
++        isSealedByOther: false,
+       };
+     }
+ 
+@@ -212,121 +230,138 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+ 
+     const newDocumentData: Array<{ oldDocumentDataId: string; newDocumentDataId: string }> = [];
+ 
+-    for (const { envelopeItem, pdfData } of prefetchedItems) {
+-      const originalEnvelopeItem = envelope.envelopeItems.find((item) => item.id === envelopeItem.id);
++    let isSealed = false;
+ 
+-      if (!originalEnvelopeItem) {
+-        throw new Error(`Envelope item fields not found for envelope item ${envelopeItem.id}`);
+-      }
++    try {
++      for (const { envelopeItem, pdfData } of prefetchedItems) {
++        const originalEnvelopeItem = envelope.envelopeItems.find((item) => item.id === envelopeItem.id);
+ 
+-      const envelopeItemFields = originalEnvelopeItem.field;
++        if (!originalEnvelopeItem) {
++          throw new Error(`Envelope item fields not found for envelope item ${envelopeItem.id}`);
++        }
+ 
+-      // Contents are inserted into the PDF when the envelope is sent, so the
+-      // current bytes already carry them and must not be drawn again. Only a
+-      // reseal starts over from the `initialData` and has to reinsert them.
+-      const envelopeItemContents = isResealing ? originalEnvelopeItem.contents : [];
++        const envelopeItemFields = originalEnvelopeItem.field;
+ 
+-      let certificateDoc: PDF | null = null;
+-      let auditLogDoc: PDF | null = null;
++        // Contents are inserted into the PDF when the envelope is sent, so the
++        // current bytes already carry them and must not be drawn again. Only a
++        // reseal starts over from the `initialData` and has to reinsert them.
++        const envelopeItemContents = isResealing ? originalEnvelopeItem.contents : [];
+ 
+-      if (needsCertificate || needsAuditLog) {
+-        const pdfDoc = await PDF.load(pdfData);
++        let certificateDoc: PDF | null = null;
++        let auditLogDoc: PDF | null = null;
+ 
+-        const { width: pageWidth, height: pageHeight } = getLastPageDimensions(pdfDoc);
++        if (needsCertificate || needsAuditLog) {
++          const pdfDoc = await PDF.load(pdfData);
+ 
+-        const additionalAuditLogs = [
+-          // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+-          {
+-            ...envelopeCompletedAuditLog,
+-            id: '',
+-            createdAt: new Date(),
+-          } as TDocumentAuditLog,
+-        ];
++          const { width: pageWidth, height: pageHeight } = getLastPageDimensions(pdfDoc);
+ 
+-        const certificatePayload = {
+-          envelope: {
+-            ...envelope,
+-            status: finalEnvelopeStatus,
+-          },
+-          recipients: envelope.recipients,
+-          fields,
+-          language: envelope.documentMeta.language,
+-          envelopeOwner: {
+-            email: envelope.user.email,
+-            name: envelope.user.name || '',
+-          },
+-          envelopeItems: envelopeItems.map((item) => item.title),
+-          pageWidth,
+-          pageHeight,
+-          additionalAuditLogs,
+-        };
+-
+-        const makeCertificatePdf = async () =>
+-          usePlaywrightPdf
+-            ? getCertificatePdf({
+-                documentId,
+-                language: envelope.documentMeta.language,
+-              }).then(async (buffer) => PDF.load(buffer))
+-            : generateCertificatePdf(certificatePayload);
+-
+-        const makeAuditLogPdf = async () =>
+-          usePlaywrightPdf
+-            ? getAuditLogsPdf({
+-                documentId,
+-                language: envelope.documentMeta.language,
+-              }).then(async (buffer) => PDF.load(buffer))
+-            : generateAuditLogPdf(certificatePayload);
+-
+-        [certificateDoc, auditLogDoc] = await Promise.all([
+-          needsCertificate ? makeCertificatePdf() : null,
+-          needsAuditLog ? makeAuditLogPdf() : null,
+-        ]);
++          const additionalAuditLogs = [
++            // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
++            {
++              ...envelopeCompletedAuditLog,
++              id: '',
++              createdAt: new Date(),
++            } as TDocumentAuditLog,
++          ];
++
++          const certificatePayload = {
++            envelope: {
++              ...envelope,
++              status: finalEnvelopeStatus,
++            },
++            recipients: envelope.recipients,
++            fields,
++            language: envelope.documentMeta.language,
++            envelopeOwner: {
++              email: envelope.user.email,
++              name: envelope.user.name || '',
++            },
++            envelopeItems: envelopeItems.map((item) => item.title),
++            pageWidth,
++            pageHeight,
++            additionalAuditLogs,
++          };
++
++          const makeCertificatePdf = async () =>
++            usePlaywrightPdf
++              ? getCertificatePdf({
++                  documentId,
++                  language: envelope.documentMeta.language,
++                }).then(async (buffer) => PDF.load(buffer))
++              : generateCertificatePdf(certificatePayload);
++
++          const makeAuditLogPdf = async () =>
++            usePlaywrightPdf
++              ? getAuditLogsPdf({
++                  documentId,
++                  language: envelope.documentMeta.language,
++                }).then(async (buffer) => PDF.load(buffer))
++              : generateAuditLogPdf(certificatePayload);
++
++          [certificateDoc, auditLogDoc] = await Promise.all([
++            needsCertificate ? makeCertificatePdf() : null,
++            needsAuditLog ? makeAuditLogPdf() : null,
++          ]);
++        }
++
++        const result = await decorateAndSignPdf({
++          envelope,
++          envelopeItem,
++          envelopeItemFields,
++          envelopeItemContents,
++          isRejected,
++          rejectionReason,
++          pdfData,
++          certificateDoc,
++          auditLogDoc,
++        });
++
++        newDocumentData.push(result);
+       }
+ 
+-      const result = await decorateAndSignPdf({
+-        envelope,
+-        envelopeItem,
+-        envelopeItemFields,
+-        envelopeItemContents,
+-        isRejected,
+-        rejectionReason,
+-        pdfData,
+-        certificateDoc,
+-        auditLogDoc,
+-      });
++      isSealed = await prisma.$transaction(async (tx) => {
++        const { status: currentStatus } = await lockEnvelope(tx, envelope.id);
+ 
+-      newDocumentData.push(result);
+-    }
++        // Another job was faster, or somebody cancelled the document while this one was working.
++        if (currentStatus !== envelope.status && isDocumentCompleted(currentStatus)) {
++          return false;
++        }
++
++        for (const { oldDocumentDataId, newDocumentDataId } of newDocumentData) {
++          await tx.envelopeItem.update({
++            where: {
++              envelopeId: envelope.id,
++              documentDataId: oldDocumentDataId,
++            },
++            data: {
++              documentDataId: newDocumentDataId,
++            },
++          });
++        }
+ 
+-    await prisma.$transaction(async (tx) => {
+-      for (const { oldDocumentDataId, newDocumentDataId } of newDocumentData) {
+-        await tx.envelopeItem.update({
++        await tx.envelope.update({
+           where: {
+-            envelopeId: envelope.id,
+-            documentDataId: oldDocumentDataId,
++            id: envelope.id,
+           },
+           data: {
+-            documentDataId: newDocumentDataId,
++            status: finalEnvelopeStatus,
++            completedAt: new Date(),
+           },
+         });
+-      }
+ 
+-      await tx.envelope.update({
+-        where: {
+-          id: envelope.id,
+-        },
+-        data: {
+-          status: finalEnvelopeStatus,
+-          completedAt: new Date(),
+-        },
+-      });
++        await tx.documentAuditLog.create({
++          data: envelopeCompletedAuditLog,
++        });
+ 
+-      await tx.documentAuditLog.create({
+-        data: envelopeCompletedAuditLog,
++        return true;
+       });
+-    });
++    } finally {
++      if (!isSealed) {
++        await deleteUnusedPdfs(newDocumentData.map(({ newDocumentDataId }) => newDocumentDataId));
++      }
++    }
+ 
+-    if (!isRejected && !isResealing) {
++    if (isSealed && !isRejected && !isResealing) {
+       countMeasure('documenso.documents.signed');
+     }
+ 
+@@ -334,9 +369,16 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+       envelopeId: envelope.id,
+       envelopeStatus: envelope.status,
+       isRejected,
++      isSealedByOther: !isSealed,
+     };
+   });
+ 
++  // The job that sealed it sends the webhook and the mails.
++  if (isSealedByOther) {
++    io.logger.info(`Document ${documentId} was already finished, nothing to seal`);
++    return;
++  }
++
+   const updatedEnvelope = await prisma.envelope.findFirstOrThrow({
+     where: {
+       id: envelopeId,
+@@ -371,6 +413,26 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+   }
+ };
+ 
++const isSealedBy = async (envelopeId: string, transactionId: string) =>
++  (await prisma.documentAuditLog.count({
++    where: {
++      envelopeId,
++      type: DOCUMENT_AUDIT_LOG_TYPE.DOCUMENT_COMPLETED,
++      data: { path: ['transactionId'], equals: transactionId },
++    },
++  })) > 0;
++
++/** Never throws, so it cannot hide why sealing failed. The daily job finds what is left. */
++const deleteUnusedPdfs = async (documentDataIds: string[]) => {
++  const results = await Promise.allSettled(documentDataIds.map(async (id) => deleteDocumentDataIfUnused(id)));
++
++  const failed = results.filter((result) => result.status === 'rejected').length;
++
++  if (failed > 0) {
++    console.error(`Could not delete ${failed} PDF(s) of a seal that did not finish`);
++  }
++};
++
+ type DecorateAndSignPdfOptions = {
+   envelope: Pick<Envelope, 'id' | 'title' | 'useLegacyFieldInsertion' | 'internalVersion'>;
+   envelopeItem: EnvelopeItem & { documentData: DocumentData };
+diff --git a/packages/lib/jobs/definitions/internal/seal-document.test.ts b/packages/lib/jobs/definitions/internal/seal-document.test.ts
+new file mode 100644
+index 0000000..d35ac25
+--- /dev/null
++++ b/packages/lib/jobs/definitions/internal/seal-document.test.ts
+@@ -0,0 +1,287 @@
++import { readFile } from 'node:fs/promises';
++import { prisma } from '@documenso/prisma';
++import { seedPendingDocument } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { PDF } from '@libpdf/core';
++import { DocumentStatus, SigningStatus, WebhookTriggerEvents } from '@prisma/client';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { completeDocumentWithToken } from '../../../server-only/document/complete-document-with-token';
++import { rejectDocumentWithToken } from '../../../server-only/document/reject-document-with-token';
++import { triggerWebhook } from '../../../server-only/webhooks/trigger/trigger-webhook';
++import { getFileServerSide } from '../../../universal/upload/get-file.server';
++import { mapSecondaryIdToDocumentId } from '../../../utils/envelope';
++import { jobs } from '../../client';
++import type { TSealDocumentJobDefinition } from './seal-document';
++import { run as sealDocument } from './seal-document.handler';
++
++vi.mock('../../client', () => ({ jobs: { triggerJob: vi.fn() } }));
++vi.mock('../../../server-only/webhooks/trigger/trigger-webhook', () => ({ triggerWebhook: vi.fn() }));
++
++/**
++ * TDPdf fork, patch 0016. Needs a throwaway migrated Postgres in NEXT_PRIVATE_DATABASE_URL, so it only runs with
++ * RUN_DATABASE_TESTS=1. Never point it at real data. Start it like `delete-unused-document-data.test.ts`.
++ */
++describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('a document is sealed once', () => {
++  beforeEach(() => {
++    vi.mocked(jobs.triggerJob).mockReset();
++    vi.mocked(triggerWebhook).mockReset();
++  });
++
++  afterEach(() => vi.unstubAllGlobals());
++
++  const seed = async (signers: string[]) => {
++    const { user, team } = await seedUser();
++    const envelope = await seedPendingDocument(user, team.id, signers, { internalVersion: 2 });
++    const recipients = await prisma.recipient.findMany({ where: { envelopeId: envelope.id }, orderBy: { id: 'asc' } });
++
++    return { envelope, recipients, documentId: mapSecondaryIdToDocumentId(envelope.secondaryId) };
++  };
++
++  const seedSigned = async () => {
++    const seeded = await seed(['signer@example.org']);
++    await prisma.recipient.updateMany({
++      where: { envelopeId: seeded.envelope.id },
++      data: { signingStatus: SigningStatus.SIGNED, signedAt: new Date() },
++    });
++
++    return seeded;
++  };
++
++  /** Like the job runner: remembers the result of a finished task, and tries a failed job again, three times at most. */
++  const runJob = async (
++    payload: TSealDocumentJobDefinition,
++    /** Runs after a task did its work and before its result is remembered. */
++    afterTask: (key: string, attempt: number) => void = () => undefined,
++  ) => {
++    const results = new Map<string, unknown>();
++
++    for (let attempt = 1; ; attempt += 1) {
++      try {
++        return await sealDocument({
++          payload,
++          io: {
++            logger: { info: () => undefined },
++            runTask: async (key: string, task: () => Promise<unknown>) => {
++              if (!results.has(key)) {
++                const result = await task();
++                afterTask(key, attempt);
++                results.set(key, result);
++              }
++
++              return results.get(key);
++            },
++          },
++        } as never);
++      } catch (err) {
++        if (attempt > 3) {
++          throw err;
++        }
++      }
++    }
++  };
++
++  const queuedJobs = (name: string) =>
++    vi
++      .mocked(jobs.triggerJob)
++      .mock.calls.map(([job]) => job)
++      .filter((job) => job.name === name);
++
++  const webhooks = (event: WebhookTriggerEvents) =>
++    vi.mocked(triggerWebhook).mock.calls.filter(([options]) => options.event === event);
++
++  const readPdf = async (envelopeId: string) => {
++    const { documentData } = await prisma.envelopeItem.findFirstOrThrow({
++      where: { envelopeId },
++      include: { documentData: true },
++    });
++
++    return { id: documentData.id, bytes: await getFileServerSide(documentData) };
++  };
++
++  /** Every PDF that came from the same original, attached to a document or not. */
++  const countCopies = async (initialData: string) => prisma.documentData.count({ where: { initialData } });
++
++  const makeOriginalUnique = async (envelopeId: string) => {
++    const item = await prisma.envelopeItem.findFirstOrThrow({ where: { envelopeId } });
++    const initialData = `original of ${envelopeId}`;
++    await prisma.documentData.update({ where: { id: item.documentDataId }, data: { initialData } });
++
++    return initialData;
++  };
++
++  const expectSealedOnce = async (
++    envelopeId: string,
++    status: DocumentStatus = DocumentStatus.COMPLETED,
++    event: WebhookTriggerEvents = WebhookTriggerEvents.DOCUMENT_COMPLETED,
++  ) => {
++    const envelope = await prisma.envelope.findUniqueOrThrow({ where: { id: envelopeId } });
++    expect(envelope.status).toBe(status);
++    expect(await prisma.documentAuditLog.count({ where: { envelopeId, type: 'DOCUMENT_COMPLETED' } })).toBe(1);
++    expect(webhooks(event)).toHaveLength(1);
++    expect(queuedJobs('send.document.completed.emails')).toHaveLength(status === DocumentStatus.COMPLETED ? 1 : 0);
++  };
++
++  it('when two signers finish at the same moment', async () => {
++    // What one seal makes of this document, to compare with.
++    const single = await seed(['first@example.org', 'second@example.org']);
++    await prisma.recipient.updateMany({
++      where: { envelopeId: single.envelope.id },
++      data: { signingStatus: SigningStatus.SIGNED, signedAt: new Date() },
++    });
++    await runJob({ documentId: single.documentId });
++    const expectedPages = (await PDF.load((await readPdf(single.envelope.id)).bytes)).getPageCount();
++
++    for (let round = 0; round < 3; round += 1) {
++      vi.mocked(triggerWebhook).mockReset();
++      vi.mocked(jobs.triggerJob).mockReset();
++
++      const { envelope, recipients } = await seed(['first@example.org', 'second@example.org']);
++      const initialData = await makeOriginalUnique(envelope.id);
++
++      // Neither request goes on until both signatures are stored, so both see a document everybody has signed.
++      let arrived = 0;
++      let release = () => undefined as void;
++      const bothSigned = new Promise<void>((resolve) => {
++        release = resolve;
++      });
++      vi.mocked(jobs.triggerJob).mockImplementation(async (job) => {
++        if (job.name === 'send.recipient.signed.email') {
++          arrived += 1;
++
++          if (arrived === 2) {
++            release();
++          }
++
++          await bothSigned;
++        }
++      });
++
++      await Promise.all(
++        recipients.map(async ({ token }) =>
++          completeDocumentWithToken({ token, id: { type: 'envelopeId', id: envelope.id } }),
++        ),
++      );
++
++      const sealJobs = queuedJobs('internal.seal-document');
++      expect(sealJobs).toHaveLength(2);
++
++      await Promise.all(sealJobs.map(async (job) => runJob(job.payload as TSealDocumentJobDefinition)));
++
++      await expectSealedOnce(envelope.id);
++      expect((await PDF.load((await readPdf(envelope.id)).bytes)).getPageCount()).toBe(expectedPages);
++      expect(await countCopies(initialData)).toBe(1);
++    }
++  }, 120_000);
++
++  it('when a second job starts after the first is done', async () => {
++    const { envelope, documentId } = await seedSigned();
++
++    await runJob({ documentId });
++    const sealed = await readPdf(envelope.id);
++    await runJob({ documentId });
++
++    await expectSealedOnce(envelope.id);
++    expect(await readPdf(envelope.id)).toEqual(sealed);
++  }, 60_000);
++
++  it('when the sweep for unsealed documents comes late', async () => {
++    const { envelope, documentId } = await seedSigned();
++
++    await runJob({ documentId });
++    const sealed = await readPdf(envelope.id);
++    await runJob({ documentId, isResealing: true, onlyIfPending: true });
++
++    await expectSealedOnce(envelope.id);
++    expect(await readPdf(envelope.id)).toEqual(sealed);
++  }, 60_000);
++
++  it('and the sweep still seals and mails a document that was missed', async () => {
++    const { envelope, documentId } = await seedSigned();
++
++    // `isResealing` starts from the original, so it has to be a real PDF.
++    await runJob({ documentId, isResealing: true, onlyIfPending: true });
++
++    await expectSealedOnce(envelope.id);
++  }, 60_000);
++
++  it('when it was rejected and two jobs run', async () => {
++    const { envelope, recipients, documentId } = await seed(['first@example.org', 'second@example.org']);
++    await rejectDocumentWithToken({
++      token: recipients[0].token,
++      id: { type: 'envelopeId', id: envelope.id },
++      reason: 'no',
++    });
++    vi.mocked(triggerWebhook).mockReset();
++    // The rejection stamp asks the running app for its font.
++    vi.stubGlobal('fetch', async (url: string) => new Response(await readFile(`public${new URL(url).pathname}`)));
++
++    await Promise.all([runJob({ documentId }), runJob({ documentId })]);
++
++    await expectSealedOnce(envelope.id, DocumentStatus.REJECTED, WebhookTriggerEvents.DOCUMENT_REJECTED);
++  }, 60_000);
++
++  it('and still tells everybody when the job stops right after sealing and is tried again', async () => {
++    const { envelope, documentId } = await seedSigned();
++
++    await runJob({ documentId }, (key, attempt) => {
++      if (key === 'seal-document' && attempt === 1) {
++        throw new Error('the database went away before the result was stored');
++      }
++    });
++
++    await expectSealedOnce(envelope.id);
++  }, 60_000);
++
++  it('and leaves a document alone that was cancelled in the meantime', async () => {
++    const { envelope, documentId } = await seedSigned();
++    await prisma.envelope.update({ where: { id: envelope.id }, data: { status: DocumentStatus.CANCELLED } });
++
++    await runJob({ documentId });
++
++    expect((await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status).toBe(
++      DocumentStatus.CANCELLED,
++    );
++    expect(jobs.triggerJob).not.toHaveBeenCalled();
++    expect(triggerWebhook).not.toHaveBeenCalled();
++  }, 60_000);
++
++  it('and does not finish a document that is cancelled while it is being sealed', async () => {
++    const { envelope, documentId } = await seedSigned();
++    const initialData = await makeOriginalUnique(envelope.id);
++    // Otherwise the job stores one first, and would already wait there.
++    await prisma.envelope.update({ where: { id: envelope.id }, data: { qrToken: `qr_${envelope.id}` } });
++    let pending: ReturnType<typeof runJob> | undefined;
++
++    await prisma.$transaction(async (tx) => {
++      await tx.$queryRaw`SELECT "id" FROM "Envelope" WHERE "id" = ${envelope.id} FOR NO KEY UPDATE`;
++      pending = runJob({ documentId });
++      // It has stored the new PDF by then, and waits for the lock.
++      await vi.waitUntil(async () => (await countCopies(initialData)) === 2, { timeout: 4000 });
++      await tx.envelope.update({ where: { id: envelope.id }, data: { status: DocumentStatus.CANCELLED } });
++    });
++    await pending;
++
++    expect((await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status).toBe(
++      DocumentStatus.CANCELLED,
++    );
++    expect(await countCopies(initialData)).toBe(1);
++    expect(triggerWebhook).not.toHaveBeenCalled();
++  }, 60_000);
++
++  it('and a failed seal leaves no PDF behind', async () => {
++    const { envelope, documentId } = await seedSigned();
++    const initialData = await makeOriginalUnique(envelope.id);
++    const broken = await prisma.documentData.create({ data: { type: 'BYTES_64', data: 'bmV3', initialData: 'bmV3' } });
++    await prisma.envelopeItem.create({
++      data: { id: `item_${broken.id}`, title: 'Broken', order: 2, envelopeId: envelope.id, documentDataId: broken.id },
++    });
++
++    await expect(runJob({ documentId })).rejects.toThrow();
++
++    expect(await countCopies(initialData)).toBe(1);
++    expect((await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status).toBe(
++      DocumentStatus.PENDING,
++    );
++  }, 60_000);
++});
+diff --git a/packages/lib/jobs/definitions/internal/seal-document.ts b/packages/lib/jobs/definitions/internal/seal-document.ts
+index 01c51b8..6627b67 100644
+--- a/packages/lib/jobs/definitions/internal/seal-document.ts
++++ b/packages/lib/jobs/definitions/internal/seal-document.ts
+@@ -9,6 +9,8 @@ const SEAL_DOCUMENT_JOB_DEFINITION_SCHEMA = z.object({
+   documentId: z.number(),
+   sendEmail: z.boolean().optional(),
+   isResealing: z.boolean().optional(),
++  /** TDPdf fork, patch 0016. Set with `isResealing` when a finished document must not be sealed again. */
++  onlyIfPending: z.boolean().optional(),
+   requestMetadata: ZRequestMetadataSchema.optional(),
+ });
+ 
+diff --git a/packages/lib/server-only/document-data/delete-document-data-if-unused.ts b/packages/lib/server-only/document-data/delete-document-data-if-unused.ts
+new file mode 100644
+index 0000000..bccbb0c
+--- /dev/null
++++ b/packages/lib/server-only/document-data/delete-document-data-if-unused.ts
+@@ -0,0 +1,23 @@
++import { prisma } from '@documenso/prisma';
++
++/**
++ * TDPdf fork, patch 0016. Deletes a stored PDF unless a document uses it, or it is the kept original of one that was
++ * sealed again. Returns whether it was deleted.
++ *
++ * The lock comes first, in a statement of its own. Attaching a PDF to a document takes a share lock on the PDF, so
++ * after ours nobody can attach it, and the check below sees whoever was faster. In a single `DELETE` the check would
++ * run before the wait, and the foreign key would then delete the file of that document.
++ */
++export const deleteDocumentDataIfUnused = async (id: string) =>
++  await prisma.$transaction(async (tx) => {
++    await tx.$queryRaw`SELECT "id" FROM "DocumentData" WHERE "id" = ${id} FOR UPDATE`;
++
++    const deleted = await tx.$executeRaw`
++      DELETE FROM "DocumentData" d
++      WHERE d."id" = ${id}
++        AND NOT EXISTS (SELECT 1 FROM "EnvelopeItem" i WHERE i."documentDataId" = d."id")
++        AND NOT EXISTS (SELECT 1 FROM "TdpdfReplacedDocumentData" r WHERE r."documentDataId" = d."id")
++    `;
++
++    return deleted > 0;
++  });
+diff --git a/packages/lib/server-only/document-data/erase-unused-uploads.test.ts b/packages/lib/server-only/document-data/erase-unused-uploads.test.ts
+new file mode 100644
+index 0000000..ee86cf8
+--- /dev/null
++++ b/packages/lib/server-only/document-data/erase-unused-uploads.test.ts
+@@ -0,0 +1,192 @@
++import { prisma } from '@documenso/prisma';
++import { seedBlankDocument, seedCompletedDocument } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { DocumentDataType } from '@prisma/client';
++import { DateTime } from 'luxon';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { getEraseUnusedUploadsMode } from '../../constants/retention';
++import { run as runJob } from '../../jobs/definitions/internal/erase-deleted-documents.handler';
++import { deleteDocumentDataIfUnused } from './delete-document-data-if-unused';
++import { eraseUnusedUploads } from './erase-unused-uploads';
++
++describe('the switch for unused uploads', () => {
++  afterEach(() => vi.unstubAllEnvs());
++
++  it.each([
++    ['on', 'on'],
++    ['off', 'off'],
++    ['', 'dry-run'],
++    ['ON', 'dry-run'],
++  ])('reads %j as %s, whatever the one for deleted documents says', (value, expected) => {
++    vi.stubEnv('NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS', 'on');
++    vi.stubEnv('NEXT_PRIVATE_ERASE_UNUSED_UPLOADS', value);
++
++    expect(getEraseUnusedUploadsMode()).toBe(expected);
++  });
++});
++
++/**
++ * TDPdf fork, patch 0016. Needs a throwaway migrated Postgres in NEXT_PRIVATE_DATABASE_URL, so it only runs with
++ * RUN_DATABASE_TESTS=1. Never point it at real data: it erases.
++ */
++describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('erasing unused uploads', () => {
++  const now = new Date();
++  const lines: string[] = [];
++  const run = async (mode: 'dry-run' | 'on' = 'on', limit = 50) =>
++    eraseUnusedUploads({ now, mode, limit, log: (line) => void lines.push(line) });
++
++  const setAge = async (id: string, days: number) => {
++    const createdAt = DateTime.fromJSDate(now).minus({ days }).toJSDate();
++    await prisma.$executeRaw`
++      UPDATE "DocumentData" SET "tdpdfCreatedAt" = ${createdAt}::timestamptz AT TIME ZONE 'UTC' WHERE "id" = ${id}
++    `;
++  };
++
++  const upload = async (days: number) => {
++    const { id } = await prisma.documentData.create({
++      data: { type: DocumentDataType.BYTES_64, data: 'c2VjcmV0', initialData: 'c2VjcmV0' },
++    });
++    await setAge(id, days);
++
++    return id;
++  };
++
++  const exists = async (id: string) => (await prisma.documentData.count({ where: { id } })) === 1;
++
++  const seedDocument = async () => {
++    const { user, team } = await seedUser();
++    const envelope = await seedBlankDocument(user, team.id);
++    const item = await prisma.envelopeItem.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++
++    return { envelope, item };
++  };
++
++  beforeEach(async () => {
++    lines.length = 0;
++    await prisma.documentData.deleteMany({ where: { envelopeItem: null } });
++  });
++
++  afterEach(() => vi.unstubAllEnvs());
++
++  it('erases an upload after seven days and not before', async () => {
++    const old = await upload(7);
++    const recent = await upload(6.9);
++
++    expect(await run()).toMatchObject({ due: 1, erased: 1, failed: 0, isComplete: true });
++    expect([await exists(old), await exists(recent)]).toEqual([false, true]);
++  });
++
++  it('never touches the PDF of a document, however old', async () => {
++    const { item } = await seedDocument();
++    await setAge(item.documentDataId, 1000);
++
++    expect(await run()).toMatchObject({ due: 0, erased: 0 });
++    expect(await deleteDocumentDataIfUnused(item.documentDataId)).toBe(false);
++    expect(await exists(item.documentDataId)).toBe(true);
++  });
++
++  it('keeps the signed PDF that sealing again replaced', async () => {
++    const { user, team } = await seedUser();
++    const envelope = await seedCompletedDocument(user, team.id, ['signer@example.org']);
++    const item = await prisma.envelopeItem.findFirstOrThrow({ where: { envelopeId: envelope.id } });
++    await setAge(item.documentDataId, 1000);
++    await prisma.envelopeItem.update({ where: { id: item.id }, data: { documentDataId: await upload(0) } });
++
++    expect(await run()).toMatchObject({ due: 0, erased: 0 });
++    expect(await deleteDocumentDataIfUnused(item.documentDataId)).toBe(false);
++    expect(await exists(item.documentDataId)).toBe(true);
++  });
++
++  it('spares an upload that is attached to a document at that very moment', async () => {
++    const { envelope } = await seedDocument();
++    const id = await upload(30);
++    let pending: ReturnType<typeof run> | undefined;
++
++    await prisma.$transaction(async (tx) => {
++      await tx.envelopeItem.create({
++        data: { id: `item_${id}`, title: 'Late', order: 2, envelopeId: envelope.id, documentDataId: id },
++      });
++      // It does not see the uncommitted item, so it lists the upload and then has to wait for it.
++      pending = run();
++      await new Promise((resolve) => setTimeout(resolve, 700));
++    });
++
++    expect(await pending).toMatchObject({ due: 1, erased: 0, failed: 0 });
++    expect(await exists(id)).toBe(true);
++    expect(await prisma.envelopeItem.count({ where: { id: `item_${id}` } })).toBe(1);
++  }, 30_000);
++
++  it('only lists in a dry run, with ids and dates and nothing else', async () => {
++    const id = await upload(30);
++
++    expect(await run('dry-run')).toMatchObject({ due: 1, erased: 0, isComplete: true });
++    expect(await exists(id)).toBe(true);
++    expect(lines[0]).toMatch(new RegExp(`^would erase ${id} stored \\d{4}-\\d{2}-\\d{2}$`));
++    expect(lines[1]).toMatch(/^mode=dry-run cutoff=\S+ due=1 erased=0 failed=0$/);
++  });
++
++  it('erases no more than the limit, oldest first, and says that some are left', async () => {
++    const [newer, oldest, middle] = [await upload(10), await upload(30), await upload(20)];
++
++    expect(await run('on', 2)).toMatchObject({ due: 3, erased: 2, isComplete: false });
++    expect([await exists(oldest), await exists(middle), await exists(newer)]).toEqual([false, false, true]);
++    expect(await run('on', 2)).toMatchObject({ due: 1, erased: 1, isComplete: true });
++  });
++
++  it('counts a new upload from when it is stored', async () => {
++    const { id } = await prisma.documentData.create({
++      data: { type: DocumentDataType.BYTES_64, data: 'bmV3', initialData: 'bmV3' },
++    });
++    const [{ age }] = await prisma.$queryRaw<{ age: number }[]>`
++      SELECT extract(epoch FROM timezone('UTC', now()) - "tdpdfCreatedAt")::float AS "age"
++      FROM "DocumentData" WHERE "id" = ${id}
++    `;
++
++    expect(Math.abs(age)).toBeLessThan(30);
++  });
++
++  describe('in the daily job', () => {
++    const runDaily = async () => {
++      const tasks: string[] = [];
++      const logger = { info: (line: string) => void lines.push(line), error: (line: string) => void lines.push(line) };
++      const runTask = async (key: string, task: () => Promise<unknown>) => {
++        tasks.push(key);
++        return task();
++      };
++      await runJob({ payload: {}, io: { runTask, logger } } as never);
++
++      return tasks;
++    };
++
++    beforeEach(async () => {
++      await prisma.envelope.updateMany({ data: { deletedAt: null } });
++      await prisma.documentAuditLog.deleteMany({ where: { envelopeId: null } });
++    });
++
++    it('lists unless its own switch is on, and listing does not raise the alert', async () => {
++      const id = await upload(30);
++      vi.stubEnv('NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS', 'on');
++
++      expect(await runDaily()).toEqual(['erase-complete']);
++      expect(await exists(id)).toBe(true);
++      expect(lines).toContainEqual(expect.stringMatching(/^\[erase-uploads\] mode=dry-run .* due=1 erased=0/));
++
++      vi.stubEnv('NEXT_PRIVATE_ERASE_UNUSED_UPLOADS', 'on');
++
++      expect(await runDaily()).toEqual(['erase-complete']);
++      expect(await exists(id)).toBe(false);
++    });
++
++    it('does not count as done when it fails, and does not fail the job', async () => {
++      await prisma.$executeRaw`ALTER TABLE "DocumentData" RENAME COLUMN "tdpdfCreatedAt" TO "tdpdfHidden"`;
++
++      try {
++        expect(await runDaily()).toEqual([]);
++        expect(lines).toContainEqual(expect.stringContaining('[erase-uploads] failed'));
++      } finally {
++        await prisma.$executeRaw`ALTER TABLE "DocumentData" RENAME COLUMN "tdpdfHidden" TO "tdpdfCreatedAt"`;
++      }
++    });
++  });
++});
+diff --git a/packages/lib/server-only/document-data/erase-unused-uploads.ts b/packages/lib/server-only/document-data/erase-unused-uploads.ts
+new file mode 100644
+index 0000000..3e7aea3
+--- /dev/null
++++ b/packages/lib/server-only/document-data/erase-unused-uploads.ts
+@@ -0,0 +1,59 @@
++import { prisma } from '@documenso/prisma';
++import { DateTime } from 'luxon';
++
++import { ERASE_UNUSED_UPLOADS_AFTER_DAYS, type EraseMode } from '../../constants/retention';
++import { deleteDocumentDataIfUnused } from './delete-document-data-if-unused';
++
++export type EraseUnusedUploadsOptions = {
++  now: Date;
++  mode: Exclude<EraseMode, 'off'>;
++  /** The most PDFs one run may erase. */
++  limit: number;
++  /** Gets ids, dates and counts only. */
++  log: (line: string) => void;
++};
++
++/**
++ * TDPdf fork, patch 0016. Erases PDFs that never became part of a document: an upload somebody gave up on, a file sent
++ * along to replace the one of a template (it is copied), or what a failed send left behind.
++ */
++export const eraseUnusedUploads = async ({ now, mode, limit, log }: EraseUnusedUploadsOptions) => {
++  const cutoff = DateTime.fromJSDate(now).minus({ days: ERASE_UNUSED_UPLOADS_AFTER_DAYS }).toJSDate();
++
++  const uploads = await prisma.$queryRaw<{ id: string; createdAt: Date }[]>`
++    SELECT d."id", d."tdpdfCreatedAt" AS "createdAt" FROM "DocumentData" d
++    WHERE d."tdpdfCreatedAt" <= ${cutoff}::timestamptz AT TIME ZONE 'UTC'
++      AND NOT EXISTS (SELECT 1 FROM "EnvelopeItem" i WHERE i."documentDataId" = d."id")
++      AND NOT EXISTS (SELECT 1 FROM "TdpdfReplacedDocumentData" r WHERE r."documentDataId" = d."id")
++    ORDER BY d."tdpdfCreatedAt", d."id"
++  `;
++
++  let erased = 0;
++  let failed = 0;
++
++  for (const { id, createdAt } of uploads.slice(0, limit)) {
++    const line = `${id} stored ${createdAt.toISOString().slice(0, 10)}`;
++
++    if (mode === 'dry-run') {
++      log(`would erase ${line}`);
++      continue;
++    }
++
++    try {
++      if (await deleteDocumentDataIfUnused(id)) {
++        erased += 1;
++        log(`erased ${line}`);
++      }
++    } catch (err) {
++      failed += 1;
++      log(`could not erase ${line}: ${err instanceof Error ? err.name : 'unknown error'}`);
++    }
++  }
++
++  const due = uploads.length;
++
++  log(`mode=${mode} cutoff=${cutoff.toISOString().slice(0, 10)} due=${due} erased=${erased} failed=${failed}`);
++
++  // A dry run has done all it should. The list is there for whoever decides about switching it on.
++  return { due, erased, failed, isComplete: mode === 'dry-run' || (failed === 0 && due <= limit) };
++};
+diff --git a/packages/lib/server-only/document/erase-deleted-documents.ts b/packages/lib/server-only/document/erase-deleted-documents.ts
+index b85d643..92be336 100644
+--- a/packages/lib/server-only/document/erase-deleted-documents.ts
++++ b/packages/lib/server-only/document/erase-deleted-documents.ts
+@@ -2,7 +2,7 @@ import { prisma } from '@documenso/prisma';
+ import { EnvelopeType, type Prisma } from '@prisma/client';
+ import { DateTime } from 'luxon';
+ 
+-import { ERASE_DELETED_AFTER_DAYS, type EraseDeletedMode } from '../../constants/retention';
++import { ERASE_DELETED_AFTER_DAYS, type EraseMode } from '../../constants/retention';
+ import { lockEnvelope } from '../envelope/lock-envelope';
+ 
+ /** Audit entries whose document is already gone are small, so they get their own, higher cap. */
+@@ -10,7 +10,7 @@ const MAX_ENTRIES_PER_RUN = 5_000;
+ 
+ export type EraseDeletedDocumentsOptions = {
+   now: Date;
+-  mode: Exclude<EraseDeletedMode, 'off'>;
++  mode: Exclude<EraseMode, 'off'>;
+   /** The most documents one run may erase. */
+   limit: number;
+   /** Gets ids, dates and counts only. Never pass it a name, address, title or error message. */
+diff --git a/packages/prisma/migrations/20261227000000_tdpdf_document_data_created_at/migration.sql b/packages/prisma/migrations/20261227000000_tdpdf_document_data_created_at/migration.sql
+new file mode 100644
+index 0000000..50e0739
+--- /dev/null
++++ b/packages/prisma/migrations/20261227000000_tdpdf_document_data_created_at/migration.sql
+@@ -0,0 +1,4 @@
++-- TDPdf fork (patch 0016). When a PDF was stored, so that uploads no document uses can be erased some days later. How
++-- old the existing rows are is unknown. They count from today, which is never too early. Not in schema.prisma on
++-- purpose: only the erase job reads it, and an older image fills it in without knowing about it.
++ALTER TABLE "DocumentData" ADD COLUMN IF NOT EXISTS "tdpdfCreatedAt" TIMESTAMP(3) NOT NULL DEFAULT timezone('UTC', now());

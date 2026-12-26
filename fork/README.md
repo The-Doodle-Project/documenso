@@ -42,7 +42,7 @@ Applied before everything else. Reverts the seven upstream commits for external 
 the admin overhaul (#3447, #3636, #3637, #3640), grouped fields (#3581) and the typography and woff2 webfonts
 change (#3103), so v2.23.1 behaves like v2.22.0 for those, and adopts the rest of 2.23. Regenerate it by
 cloning the tag, `git revert` the commits newest first (resolve the two conflicts by dropping upstream's
-embed `version-mismatch` guard and its test), then `git diff --binary v2.23.1 HEAD`. Patches 0001-0015 are
+embed `version-mismatch` guard and its test), then `git diff --binary v2.23.1 HEAD`. Patches 0001-0016 are
 generated on top of the result.
 
 ### 0001 — Azure Key Vault signing transport (`azure-kv`)
@@ -193,6 +193,27 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0016 — a document is sealed once, unused uploads are erased
+
+- **Sealing.** When the last two signers finish at the same moment, both requests queue a seal job. Upstream lets both run: the second one
+  signed the signed PDF again, wrote a second "completed" entry and sent the mails and the webhook twice. Now `seal-document.handler.ts` stops when the
+  document is already finished, and checks again under the envelope lock just before it stores the result. Only the job that sealed sends mails and the webhook.
+- A job that is repeated after its own seal still sends them: it recognises the seal by the `transactionId` in the audit entry
+  (not for a seal made by an older image: do not deploy while a document is being finished).
+- The sweep for unsealed documents passes `onlyIfPending`. An admin re-seal of a finished document works as before.
+- A seal that fails or comes second deletes the PDFs it had stored. The AES/QES branch (`finalize-tsp-completion.ts`) only has the check at the
+  start; it is unreachable here.
+- **Unused uploads.** `erase-unused-uploads.ts` runs in the daily erase job, after the documents. It takes PDFs without a document that were stored 7 days ago
+  or earlier (`retention.ts`), at most 50 per run, and never the kept original of a re-sealed document. Log lines start with `[erase-uploads]`.
+- `NEXT_PRIVATE_ERASE_UNUSED_UPLOADS` in `deploy/docker-compose.yml` is separate from the switch of patch 0015: `dry-run` lists, `on` erases, `off` skips.
+  Listing never raises the alert of patch 0015; a failure or a backlog with `on` does.
+- **Before switching it on:** an API client that stores one upload and creates documents from it again and again (they are copies) gets "Document data not
+  found" once that upload is erased. Look for such ids in the lists first.
+- `delete-document-data-if-unused.ts` locks the PDF in a statement of its own before it checks. Do not merge the two: deleting a PDF deletes the item that
+  uses it, and a single `DELETE` would miss a document that is just being created.
+- Migration `20261227000000_tdpdf_document_data_created_at`: `DocumentData.tdpdfCreatedAt`, filled by the database. Existing rows count from the
+  day it ran. Not in `schema.prisma`. It needs a short exclusive lock, so do not deploy while the nightly backup dumps the database. **Rollback:** tdp.4 runs on the migrated database; leave the column in place.
+
 ### 0015 — deleted documents are erased after 120 days
 
 - `erase-deleted-documents.ts` runs daily at 04:30 UTC as a normal background job. It selects on `deletedAt` only: a document nobody
@@ -214,7 +235,7 @@ The widget's own scripts are then trusted via `strict-dynamic`. Third-party styl
 - Managers of a team can now hide a document that was sent to the team's own address. Before, nobody could, and it would be held forever.
 - **Rollback.** tdp.3 runs on the migrated database without errors; it only stops erasing. Leave the migration in place. What was erased comes back
   only from a dump.
-- Not covered: the settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs (TDP-1646).
+- Not covered: the settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs.
 
 ### 0014 — a PDF goes with its document
 
@@ -231,7 +252,7 @@ The widget's own scripts are then trusted via `strict-dynamic`. Third-party styl
   The second makes the next deploy of tdp.3 or later put the triggers back. The same DELETE clears a migration that failed half way.
 - Still left behind: PDFs of completed, rejected and cancelled documents (deleting one only hides it) and the sent or finished documents
   of a deleted user, team or organisation (they move to the deleted-account service user), both by upstream's design; uploads that never became
-  a document; a custom PDF uploaded for a template (it is copied); PDFs from a failed seal or send. The migration does not clean up
+  a document; a custom PDF uploaded for a template (it is copied); PDFs from a failed seal or send. Patch 0016 handles these last three. The migration does not clean up
   rows from before it (production had none on 2026-12-25). S3 and Azure Blob files are not removed (we use neither).
 - `delete-unused-document-data.test.ts` needs the same throwaway Postgres as `signing-races.test.ts`; its header says how to start it.
 
