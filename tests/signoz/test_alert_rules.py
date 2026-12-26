@@ -70,6 +70,13 @@ class RuleShape(unittest.TestCase):
         patch = os.path.join(HERE, "..", "..", "fork", "patches", "0015-erase-deleted-documents.patch")
         self.assertIn(f"gaugeMeasure('{alert_rules.ERASE_METRIC}'", open(patch, encoding="utf-8").read())
 
+    def test_unsealed_rule_reads_the_measure_the_server_sends(self):
+        rule = {r["name"]: r for r in RULES}["TDPdf App - A signed document is not sealed"]
+        self.assertEqual((rule["target"], rule["severity"]), (0, "critical"))
+        self.assertIn("UNION ALL", rule["query"])
+        patch = os.path.join(HERE, "..", "..", "fork", "patches", "0017-deploy-and-seal-checks.patch")
+        self.assertIn(f"gaugeMeasure('{alert_rules.UNSEALED_METRIC}'", open(patch, encoding="utf-8").read())
+
     def test_runbooks_name_the_real_container(self):
         for r in RULES:
             self.assertNotIn("documenso-documenso-1", r["description"], r["name"])

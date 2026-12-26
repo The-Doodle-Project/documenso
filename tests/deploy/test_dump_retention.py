@@ -18,6 +18,7 @@ case "$*" in
   *.Image*|*.Id*) echo sha256:image ;;
   *printenv*) echo documenso ;;
   *pg_dumpall*) echo "-- dump" ;;
+  *api/health*) echo ok ;;
 esac
 """
 

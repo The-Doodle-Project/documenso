@@ -169,3 +169,6 @@ source is upstream at the commit in `fork/pins.env` with the patches in `fork/pa
   `v2.23.1-tdp.5`. One database migration (one column). When the last two signers finished at the same moment, the document could be sealed
   twice and everybody got the finished document twice. The daily erase job now also covers uploaded PDFs that no document has used for 7 days. It has its own switch
   and ships as list only.
+- **Start and sealing checks** (`fork/patches/0017-deploy-and-seal-checks.patch`). Image tag `v2.23.1-tdp.6`. No migration. The server starts only when all database
+  migrations of its version are applied. A new measure counts documents that are ready to be sealed for over 30 minutes. A
+  background job that is given up is logged as an error. Adds tests, and corrects one that failed now and then.

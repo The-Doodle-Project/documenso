@@ -65,8 +65,8 @@ certificate (for example one in Adobe's AATL) is only issued for a key generated
 HSM, so the `.p12` route is closed for exactly the certificates people want.
 
 The `azure-kv` transport fills that gap. Documenso hashes the document locally and sends only the
-digest to Key Vault's `sign` operation; the key itself never leaves the vault. It checks at startup
-that the configured certificate really belongs to the vault key, and it requires a versioned key
+digest to Key Vault's `sign` operation; the key itself never leaves the vault. It checks before the
+first signature after a start that the configured certificate really belongs to the vault key, and it requires a versioned key
 id so a certificate renewal can never silently change the signing key. Configuration and setup are
 documented in the patch itself (`apps/docs/.../signing-certificate/azure-key-vault.mdx`) and
 summarised in [`fork/README.md`](fork/README.md).

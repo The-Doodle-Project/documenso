@@ -109,6 +109,8 @@ GROUP BY ts""",
 MAIL_METRIC = "documenso.mail.sent"
 #: Exported every minute while the server runs, whatever the traffic.
 ALIVE_METRIC = "documenso.documents.stuck"
+#: Documents ready to be sealed for over 30 minutes and still not sealed (fork patch 0017), exported every minute.
+UNSEALED_METRIC = "documenso.documents.unsealed"
 #: The relay stores and forwards, so a short SigNoz outage arrives late and must not page.
 MEASURES_MAX_MINUTES = 120
 #: Unix time of the last successful run of the daily erase job (fork patch 0015), exported every minute.
@@ -297,6 +299,40 @@ FROM (
   WHERE s.metric_name = '{MAIL_METRIC}' AND t.result = 'error'
     AND s.unix_milli >= (toUnixTimestamp(now()) - 3600) * 1000
   WINDOW w AS (PARTITION BY s.fingerprint ORDER BY s.unix_milli ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+)
+GROUP BY ts""",
+    },
+    {
+        "name": "TDPdf App - A signed document is not sealed",
+        "severity": "critical",
+        "alert_type": "METRIC_BASED_ALERT",
+        "target": 0,
+        "eval_window": "1h0m0s",
+        "frequency": "5m0s",
+        "intent": "everybody has signed a document on sign.tdpdf.com and nobody gets the finished PDF",
+        "description": (
+            "Value = documents that were signed (or rejected) over 30 minutes ago and are still pending. Sealing takes "
+            "seconds, so it has failed several times. The server stops trying 6 hours after the last signature; this "
+            "keeps firing until the document is sealed. Runbook, on doodlessd: "
+            "`docker logs --since 24h documenso-app 2>&1 | grep -A5 'seal-document.*\\(failed\\|given up\\)'` names the "
+            "cause. Often it is the signing key: check the Azure Key Vault, the signer identity and both certificates "
+            "(fork/README.md; /api/health does not test the key). When the cause is fixed, open the document in the admin "
+            "panel and choose Reseal. A document that can never be sealed (a broken PDF) has to be cancelled or deleted, or "
+            "this keeps firing and hides the next one."
+        ),
+        # The newest sample of the last day, so it stays on while the server is down. No samples is 0 here: the 'No measures' rule covers silence.
+        "query": f"""SELECT {TS},
+       toInt64(argMax(v, unix_milli)) AS value
+FROM (
+  SELECT s.unix_milli AS unix_milli, s.value AS v
+  FROM signoz_metrics.distributed_samples_v4 AS s
+  INNER JOIN (
+    {_app_series(UNSEALED_METRIC)}
+  ) AS t ON s.fingerprint = t.fingerprint
+  WHERE s.metric_name = '{UNSEALED_METRIC}'
+    AND s.unix_milli >= (toUnixTimestamp(now()) - 86400) * 1000
+  UNION ALL
+  SELECT 0 AS unix_milli, toFloat64(0) AS v
 )
 GROUP BY ts""",
     },
