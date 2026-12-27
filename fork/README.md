@@ -193,6 +193,12 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0018 — consent text and e-mail addresses in logs
+
+- `/connect/*` says that the app gets full access to the team's documents and templates, including deleting them (the
+  token is not scoped, see 0004). The new sentence is in English only.
+- `docker/otel/redact.mjs` also replaces e-mail addresses in exported log text with `:email`. The container's own log on the host still has them.
+
 ### 0017 — start and sealing checks
 
 - **`docker/start.sh`** starts the server only when every migration of its own version is applied. When `prisma migrate deploy` fails, it compares the

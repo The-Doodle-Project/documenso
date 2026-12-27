@@ -1,10 +1,12 @@
 # Overlay: switch Documenso from the self-signed .p12 to the SSL.com AATL
 # certificate held in Azure Key Vault (issue #2). Layered over the base file
-# rather than edited into it, so the cutover and the rollback are each one
-# command and the base file keeps describing a stack that works on its own:
+# rather than edited into it, so the cutover is one command:
 #
 #   cutover:   docker compose -f docker-compose.yml -f docker-compose.azure-kv.yml up -d
-#   rollback:  docker compose -f docker-compose.yml up -d
+#
+# There is no one-command rollback to the base file any more. `docker compose -f docker-compose.yml up -d` would start
+# stock upstream Documenso v2.18.0 with the self-signed certificate and without our patches, on a database that newer
+# releases have migrated. Go back by deploying the previous release (deploy/doodlessd/deploy.sh; see fork/README.md).
 #
 # Prerequisites are in fork/README.md ("Switching doodlessd to Key Vault
 # signing"): the image built by fork/build.sh, the signer identity (Paperclip

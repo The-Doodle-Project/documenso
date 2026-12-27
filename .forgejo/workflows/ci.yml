@@ -186,6 +186,8 @@ jobs:
         run: python3 -m unittest discover -s tests/presence -v
       - name: Test the pre-deploy dump cleanup
         run: python3 -m unittest discover -s tests/deploy -v
+      - name: Test the backup heartbeat
+        run: python3 -m unittest discover -s tests/backup -v
 
   python-sandbox:
     <<: *python

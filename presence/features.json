@@ -34,7 +34,7 @@
       "id": "accurate-signed-pdf",
       "name": "Signed PDFs that match what you saw",
       "status": "ready",
-      "summary": "Field values land exactly where the signer placed them, even on pages with offset or rotated boxes.",
+      "summary": "Field values land where the signer placed them, even on pages with offset or rotated boxes, in documents made with the current editor.",
       "audiences": [
         "sender",
         "signer"

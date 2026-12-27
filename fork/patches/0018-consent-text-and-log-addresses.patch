@@ -1,0 +1,110 @@
+diff --git a/apps/remix/app/routes/_unauthenticated+/connect.tdpdf.tsx b/apps/remix/app/routes/_unauthenticated+/connect.tdpdf.tsx
+index 7e2ebec..4657a4b 100644
+--- a/apps/remix/app/routes/_unauthenticated+/connect.tdpdf.tsx
++++ b/apps/remix/app/routes/_unauthenticated+/connect.tdpdf.tsx
+@@ -174,7 +174,7 @@ export default function ConnectTdpdfPage({ loaderData }: Route.ComponentProps) {
+ 
+       <p className="mt-3 text-muted-foreground text-sm">
+         <Trans>
+-          {clientLabel} is asking to send documents for signature and read their status as {email} in {BRAND_NAME}.
++          {clientLabel} is asking to connect as {email} in {BRAND_NAME}, to send documents for signature and more.
+         </Trans>
+       </p>
+ 
+@@ -208,8 +208,8 @@ export default function ConnectTdpdfPage({ loaderData }: Route.ComponentProps) {
+ 
+       <p className="mt-3 text-muted-foreground text-xs">
+         <Trans>
+-          This creates an API token named "{client.name}" that lasts one year. You can revoke it at any time under the team's
+-          API tokens.
++          {client.name} gets full access to this team's documents and templates, including deleting them. This creates an
++          API token for {client.name} that lasts one year. You can revoke it at any time under the team's API tokens.
+         </Trans>
+       </p>
+ 
+diff --git a/docker/otel/redact.mjs b/docker/otel/redact.mjs
+index 9c65469..2e2eb42 100644
+--- a/docker/otel/redact.mjs
++++ b/docker/otel/redact.mjs
+@@ -53,7 +53,12 @@ const SECRET_IN_TEXT = new RegExp(`(/(?:${[...AFTER].join('|')})/)[^\\s/?#"'<>\\
+ // `token=…`, `input=…`, `"token":"…"` and `token: '…'`.
+ const SECRET_BY_NAME = /((?:token|input)(?:=|\\?["']?\s*:\s*\\?["']))[^\s&"'\\]{8,}/gi;
+ 
+-/** For log text: hides what follows a route that carries a secret, wherever it appears in the line. */
++// An address in a log outlives the account it belongs to: erasing the account does not reach the telemetry store.
++// The look-behind lets a match start only where a run of address characters starts. Without it a long run without an
++// "@" is read again from each of its positions, and one big log line stops the server.
++const EMAIL = /(?<![^\s@"<>(),;:[\]\\/=?&{}|`])[^\s@"<>(),;:[\]\\/=?&{}|`]+(?:@|%40)(?:[\p{L}\p{N}-]+\.)+(?:xn--[a-z0-9-]+|\p{L}{2,})/giu;
++
++/** For log text: hides e-mail addresses, and what follows a route that carries a secret, wherever it is in the line. */
+ export const redactText = (text) =>
+   text
+     .split('\n')
+@@ -61,7 +66,7 @@ export const redactText = (text) =>
+       // A stack frame names our own files, not a URL somebody opened.
+       /^\s*at /.test(line)
+         ? line
+-        : line.replace(SECRET_IN_TEXT, '$1:redacted').replace(SECRET_BY_NAME, '$1:redacted'),
++        : line.replace(SECRET_IN_TEXT, '$1:redacted').replace(SECRET_BY_NAME, '$1:redacted').replace(EMAIL, ':email'),
+     )
+     .join('\n');
+ 
+diff --git a/docker/otel/redact.test.mjs b/docker/otel/redact.test.mjs
+index 296bc2a..fa256e3 100644
+--- a/docker/otel/redact.test.mjs
++++ b/docker/otel/redact.test.mjs
+@@ -38,3 +38,29 @@ test('log text', () => {
+   assert.equal(redactText('Invalid token: expired'), 'Invalid token: expired');
+   assert.equal(redactText(`access_token=${T} recipientToken: "${T}"`), 'access_token=:redacted recipientToken: ":redacted"');
+ });
++
++test('hides e-mail addresses in log text', () => {
++  assert.equal(redactText('Sending to Jane.Doe+x@mail.example.co.uk, cc a_b@example.org.'), 'Sending to :email, cc :email.');
++  assert.equal(redactText('{"email":"someone@example.com"} ?q=someone%40example.com'), '{"email":":email"} ?q=:email');
++  assert.equal(redactText('npm@10.1.0 and @documenso/lib'), 'npm@10.1.0 and @documenso/lib');
++});
++
++test('hides the whole address, also an unusual one', () => {
++  const addresses = ["o'brien@example.com", 'jane%2Bx%40example.com', 'jöhn@example.com', 'jane!def@example.com',
++    'user@münchen.de', 'a@b.xn--p1ai', `${'x'.repeat(64)}@example.com`];
++
++  for (const address of addresses) {
++    assert.equal(redactText(`to ${address} failed`), 'to :email failed', address);
++  }
++  assert.equal(redactText('email=a@b.com&x=1 mailto:a@b.com <a@b.com>'), 'email=:email&x=1 mailto::email <:email>');
++});
++
++// Every console call of the server goes through redactText, so one long line must not stop it.
++test('stays fast on a long run without an address', () => {
++  const started = performance.now();
++
++  for (const run of ['a'.repeat(200_000), 'a.'.repeat(100_000), '%40a.'.repeat(40_000), 'a@a.'.repeat(50_000)]) {
++    redactText(run);
++  }
++  assert.ok(performance.now() - started < 2000, `${Math.round(performance.now() - started)} ms`);
++});
+diff --git a/packages/lib/server-only/connect/tdpdf-connect.test.ts b/packages/lib/server-only/connect/tdpdf-connect.test.ts
+index feb387a..4a0308f 100644
+--- a/packages/lib/server-only/connect/tdpdf-connect.test.ts
++++ b/packages/lib/server-only/connect/tdpdf-connect.test.ts
+@@ -1,4 +1,6 @@
+ import { createHash } from 'node:crypto';
++import { readFileSync } from 'node:fs';
++import path from 'node:path';
+ import { beforeEach, describe, expect, it, vi } from 'vitest';
+ 
+ vi.mock('../public-api/create-api-token', () => ({
+@@ -78,6 +80,13 @@ describe('tdpdf connect', () => {
+     expect(createApiToken).toHaveBeenLastCalledWith(expect.objectContaining({ tokenName: expect.stringMatching(/^TDPdf \(/) }));
+   });
+ 
++  // The token is not scoped, so the page must not describe it as send-and-read only.
++  it('says on the consent page that the app can delete documents', () => {
++    const page = path.join(__dirname, '../../../../apps/remix/app/routes/_unauthenticated+/connect.tdpdf.tsx');
++
++    expect(readFileSync(page, 'utf8')).toContain('including deleting them');
++  });
++
+   it('tells the consent page who is asking', () => {
+     expect(getConnectClient('https://app.foliolum.app/sign/callback')).toEqual({
+       name: 'Foliolum',

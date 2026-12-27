@@ -77,7 +77,7 @@ set -a; . /etc/doodlessd-backup/backup.env; set +a
 restic init                            # store RESTIC_PASSWORD in your password manager first
 sudo systemctl start doodlessd-backup.service
 sudo /usr/local/sbin/doodlessd-restore-rehearsal.sh
-sudo systemctl enable --now doodlessd-backup.timer doodlessd-prune.timer
+sudo systemctl enable --now doodlessd-backup.timer doodlessd-prune.timer doodlessd-restore-rehearsal.timer
 ```
 
 The installer does not enable the timers. Keep a second copy of `RESTIC_PASSWORD` somewhere that depends on
@@ -85,7 +85,7 @@ neither the server nor the password manager.
 
 ## Restore
 
-**Rehearsal, monthly.** `doodlessd-restore-rehearsal.sh` restores the newest snapshot, loads the dump into a
+**Rehearsal, monthly** (`doodlessd-restore-rehearsal.timer`). `doodlessd-restore-rehearsal.sh` restores the newest snapshot, loads the dump into a
 throwaway container with no published ports, queries real rows, checks the proxy database and removes everything.
 A non-zero exit is an outage waiting to happen. Re-run it after any change to the destination, the retention or
 the PostgreSQL major version.

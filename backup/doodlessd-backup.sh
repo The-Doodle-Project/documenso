@@ -21,7 +21,7 @@ set -euo pipefail
 
 CONFIG_FILE="${CONFIG_FILE:-/etc/doodlessd-backup/backup.env}"
 LIB_DIR="${LIB_DIR:-/usr/local/lib/doodlessd-backup}"
-LOCK_FILE="/run/doodlessd-backup.lock"
+LOCK_FILE="${LOCK_FILE:-/run/doodlessd-backup.lock}"
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "FATAL: $*" >&2; exit 1; }
@@ -145,11 +145,15 @@ install -d -m 0700 -o root -g root "$STAGE_DIR"
 # major-version bump.
 # ---------------------------------------------------------------------------
 CURRENT_STEP="postgres dumps"
+# What was not dumped. The files are still backed up, but the run then fails at the end and sends no heartbeat:
+# the documents live only in a database, so a snapshot without its dump is not a backup of them.
+DUMP_MISSING=""
+[[ -n "${PG_CONTAINERS// /}" ]] || DUMP_MISSING=" (PG_CONTAINERS is empty)"
 for container in $PG_CONTAINERS; do
   if ! docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
-    # Not fatal on its own — a stack may legitimately be stopped — but it must
-    # be loud, because "the database container was down so we skipped it" is
-    # not something to discover at restore time.
+    # Not fatal here, so that everything else is still backed up. A stack that is stopped on purpose
+    # comes out of PG_CONTAINERS.
+    DUMP_MISSING="${DUMP_MISSING} ${container}"
     otlp_log WARN 13 "postgres container '${container}' is not running; NO dump was taken this run"
     log "WARN: container '$container' is not running, skipping dump"
     continue
@@ -384,6 +388,11 @@ emit_cert_expiry() {
   return 0
 }
 emit_cert_expiry || true
+
+if [[ -n "$DUMP_MISSING" ]]; then
+  otlp_log ERROR 17 "doodlessd backup wrote a snapshot WITHOUT the database dump of:${DUMP_MISSING}, run ${RUN_ID}"
+  die "no database dump of:${DUMP_MISSING}"
+fi
 
 # The heartbeat. SigNoz alerts on its ABSENCE:
 #     now() - backup_last_success_timestamp_seconds > 36h

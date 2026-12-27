@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly doodlessd restore rehearsal
+
+[Timer]
+# First Monday of the month, clear of the daily backup (03:17) and the Sunday prune.
+OnCalendar=Mon *-*-01..07 09:00:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=doodlessd-restore-rehearsal.service
+
+[Install]
+WantedBy=timers.target
