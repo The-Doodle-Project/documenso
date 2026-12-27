@@ -11,9 +11,9 @@ src="$(cd "${1:?usage: fork/test.sh <patched source>}" && pwd)"
 : "${NEXT_PRIVATE_DATABASE_URL:?an empty throwaway Postgres}"
 
 # How many tests there are. Raise them with every patch that adds tests; lower them only when tests go on purpose.
-LIB_TESTS=559
+LIB_TESTS=560
 SIGNING_TESTS=6
-NODE_TESTS=13
+NODE_TESTS=14
 # Four tests in insert-page-overlay.test.ts are skipped by upstream until a library is updated. No other skip is allowed.
 LIB_SKIPPED=4
 
