@@ -79,8 +79,8 @@ class Heartbeat(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stubs = {"id": "#!/bin/sh\necho 0\n", "flock": "#!/bin/sh\nexit 1\n",
-                     "docker": f'#!/bin/sh\necho "$@" >> {root}/docker\n',
-                     "restic": f'#!/bin/sh\necho "$@" >> {root}/restic\n'}
+                     "docker": f'#!/bin/sh\necho "$@" >> {root}/docker-calls\n',
+                     "restic": f'#!/bin/sh\necho "$@" >> {root}/restic-calls\n'}
             for name, body in stubs.items():
                 (root / name).write_text(body)
                 (root / name).chmod(0o755)
@@ -91,8 +91,8 @@ class Heartbeat(unittest.TestCase):
             done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(done.returncode, 0)
             # The other run's scratch container and files are left alone.
-            self.assertFalse((root / "docker").exists(), done.stdout + done.stderr)
-            self.assertFalse((root / "restic").exists(), done.stdout + done.stderr)
+            self.assertFalse((root / "docker-calls").exists(), done.stdout + done.stderr)
+            self.assertFalse((root / "restic-calls").exists(), done.stdout + done.stderr)
 
 
 if __name__ == "__main__":
