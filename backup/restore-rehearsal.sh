@@ -57,6 +57,11 @@ set -a
 source "$CONFIG_FILE"
 set +a
 
+# The same lock as the backup and the prune. Taken before the cleanup trap is set: a refused run must not remove the
+# scratch container and files of the run that holds it. The daily backup skips while a rehearsal runs.
+exec 9>"${LOCK_FILE:-/run/doodlessd-backup.lock}"
+flock -n 9 || die "a backup, prune or rehearsal holds the lock"
+
 cleanup() {
   log "cleaning up"
   # --force so a container that failed to start is still removed; -v so the
@@ -75,6 +80,12 @@ install -d -m 0700 "$WORK_DIR"
 # ---------------------------------------------------------------------------
 log "listing snapshots"
 restic snapshots --tag doodlessd --last || die "cannot list snapshots"
+
+# The restore goes onto the production disk. Ask first whether it fits twice over (the database is loaded from it).
+need="$(restic stats latest --tag doodlessd --mode restore-size --json \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["total_size"] * 2 // 1024)')" || die "cannot size the snapshot"
+free="$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')"
+[[ "$free" -gt "$need" ]] || die "not enough disk for the rehearsal: ${need} kB needed, ${free} kB free"
 
 log "restoring latest snapshot into $WORK_DIR"
 # `latest` resolves against the tag, so a snapshot from another host in a shared

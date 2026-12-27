@@ -75,6 +75,25 @@ class Heartbeat(unittest.TestCase):
     def test_an_empty_dump_list_stops_the_heartbeat(self):
         self.assert_no_heartbeat("", "PG_CONTAINERS is empty")
 
+    def test_a_rehearsal_does_not_run_beside_another_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stubs = {"id": "#!/bin/sh\necho 0\n", "flock": "#!/bin/sh\nexit 1\n",
+                     "docker": f'#!/bin/sh\necho "$@" >> {root}/docker\n',
+                     "restic": f'#!/bin/sh\necho "$@" >> {root}/restic\n'}
+            for name, body in stubs.items():
+                (root / name).write_text(body)
+                (root / name).chmod(0o755)
+            (root / "backup.env").write_text("")
+            env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "CONFIG_FILE": str(root / "backup.env"),
+                                "LOCK_FILE": str(root / "lock"), "WORK_DIR": str(root / "work")}
+            script = SCRIPT.with_name("restore-rehearsal.sh")
+            done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(done.returncode, 0)
+            # The other run's scratch container and files are left alone.
+            self.assertFalse((root / "docker").exists(), done.stdout + done.stderr)
+            self.assertFalse((root / "restic").exists(), done.stdout + done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
