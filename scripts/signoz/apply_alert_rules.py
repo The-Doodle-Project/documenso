@@ -30,7 +30,6 @@ and this script attaches to it BY NAME. Rules are never created in the UI.
 import argparse
 import json
 import os
-import ssl
 import sys
 import time
 import urllib.error
@@ -44,12 +43,6 @@ CHANNEL = os.environ.get("SIGNOZ_CHANNEL", "ntfy-tdpdf")
 SOURCE = "tdpdf-server"
 MANAGED_BY = "scripts/signoz/apply_alert_rules.py"
 
-# The cluster serves its own certificate over Tailscale.
-_TLS = ssl.create_default_context()
-_TLS.check_hostname = False
-_TLS.verify_mode = ssl.CERT_NONE
-
-
 def api(path, method="GET", payload=None, key=""):
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
@@ -57,7 +50,7 @@ def api(path, method="GET", payload=None, key=""):
         headers={"SIGNOZ-API-KEY": key, "Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=90, context=_TLS) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as err:
         raise SystemExit(f"{path} {err.code}: {err.read().decode()[:400]}") from None

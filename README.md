@@ -72,11 +72,12 @@ documented in the patch itself (`apps/docs/.../signing-certificate/azure-key-vau
 summarised in [`fork/README.md`](fork/README.md).
 
 The patch is written so it could be offered to Documenso upstream as-is. If you run Documenso and
-want Key Vault signing, you can apply it to v2.18.0 directly:
+want Key Vault signing, you can apply it to the upstream release pinned in [`fork/pins.env`](fork/pins.env):
 
 ```bash
-git clone --depth 1 --branch v2.18.0 https://github.com/documenso/documenso.git
-cd documenso && git apply /path/to/fork/patches/0001-signing-azure-key-vault-transport.patch
+git clone --depth 1 --branch v2.23.1 https://github.com/documenso/documenso.git
+cd documenso && git apply /path/to/fork/patches/0000-revert-upstream-2.23-features.patch
+git apply /path/to/fork/patches/0001-signing-azure-key-vault-transport.patch
 ```
 
 ## Source code offer (AGPL-3.0)
@@ -102,8 +103,9 @@ A few principles shape everything here, in case you adapt it for your own deploy
 - **Everything is pinned.** Images are referenced by tag *and* digest (or, for the image we build
   ourselves, by recorded image ID); the upstream source is pinned to a commit and every patch to a
   checksum. Automatic updates are deliberately off for a signing service.
-- **Changes are deliberate and reversible.** Nothing deploys itself. The switch to Key Vault
-  signing is an overlay file, so moving to it — and rolling back — is one command each.
+- **Changes are deliberate and reversible.** A release deploys when its change is merged, after a
+  database dump, and goes back by itself if the app does not come up healthy. Upstream releases are
+  adopted only by decision.
 
 ## Contributing
 

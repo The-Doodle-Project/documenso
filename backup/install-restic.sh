@@ -115,6 +115,10 @@ install -m 0644 "${SRC_DIR}/systemd/doodlessd-backup.timer"      "${UNIT_DIR}/"
 install -m 0644 "${SRC_DIR}/systemd/doodlessd-prune.service"     "${UNIT_DIR}/"
 install -m 0644 "${SRC_DIR}/systemd/doodlessd-prune.timer"       "${UNIT_DIR}/"
 install -m 0644 "${SRC_DIR}/systemd/doodlessd-backup-failed@.service" "${UNIT_DIR}/"
+install -m 0644 "${SRC_DIR}/systemd/doodlessd-restore-rehearsal.service" "${UNIT_DIR}/"
+install -m 0644 "${SRC_DIR}/systemd/doodlessd-restore-rehearsal.timer"   "${UNIT_DIR}/"
+install -d -m 0755 "${UNIT_DIR}/doodlessd-backup.service.d"
+install -m 0644 "${SRC_DIR}/systemd/doodlessd-backup.service.d/10-documenso-prune.conf" "${UNIT_DIR}/doodlessd-backup.service.d/"
 systemctl daemon-reload
 
 cat <<'NEXT'

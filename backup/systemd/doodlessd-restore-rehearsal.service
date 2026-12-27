@@ -1,0 +1,17 @@
+# The monthly proof that the newest snapshot restores. Its own unit, so a failure is reported like a failed backup.
+[Unit]
+Description=doodlessd restore rehearsal (restic)
+Documentation=https://github.com/The-Doodle-Project/documenso/blob/main/backup/README.md
+Wants=docker.service network-online.target
+After=docker.service network-online.target
+OnFailure=doodlessd-backup-failed@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/doodlessd-restore-rehearsal.sh
+TimeoutStartSec=4h
+User=root
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
