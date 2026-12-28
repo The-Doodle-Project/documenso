@@ -263,10 +263,10 @@ SOURCES=(
   "/data/compose/27/letsencrypt"
 
   # Every stack's compose file and .env, by convention at /home/derek/*-stack.
-  # Tiny, and they are the instructions for rebuilding everything else.
-  "/home/derek/docs-stack"
-  "/home/derek/npm-stack"
-  "/home/derek/documenso-stack"
+  # Tiny, and they are the instructions for rebuilding everything else. A glob,
+  # not a list: the list was right once and then missed 30 new stacks. What is
+  # not settings (sources, runner work dirs, videos) is excluded below.
+  /home/derek/*-stack
   "/home/derek/docker-compose.yml"
 
   # The relay stack: compose file and provisioning script...
@@ -308,6 +308,12 @@ EXCLUDES=(
   # bucket. The non-secret half of this config lives in git; the secrets live in the
   # password manager. Neither belongs here.
   --exclude "/etc/doodlessd-backup/backup.env"
+  # In the stack directories: git checkouts, runner work dirs, videos and SBOMs.
+  # All of it exists in Forgejo or in an image, and it is 40 times the settings.
+  --exclude "/home/derek/*-stack/src"
+  --exclude "/home/derek/*-stack/_work*"
+  --exclude "/home/derek/*-stack/video"
+  --exclude "/home/derek/*-stack/sbom"
   # Backup files someone left in a stack directory; the real thing is already
   # in the set.
   --exclude "*.bak-*"
