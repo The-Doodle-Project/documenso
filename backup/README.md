@@ -80,6 +80,11 @@ sudo /usr/local/sbin/doodlessd-restore-rehearsal.sh
 sudo systemctl enable --now doodlessd-backup.timer doodlessd-prune.timer doodlessd-restore-rehearsal.timer
 ```
 
+A later change under `backup/` reaches the host only when the installer is run again.
+`sudo ./backup/check-installed.sh` lists every installed file that differs from the checkout.
+`sudo ./backup/check-db-volumes.sh`, run on a host after a failover has ended, lists database volumes that
+nothing uses any more, so you can decide what to do with them. Both only read.
+
 The installer does not enable the timers. Keep a second copy of `RESTIC_PASSWORD` somewhere that depends on
 neither the server nor the password manager.
 
