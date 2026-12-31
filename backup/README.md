@@ -91,7 +91,8 @@ neither the server nor the password manager.
 ## Restore
 
 **Rehearsal, monthly** (`doodlessd-restore-rehearsal.timer`). `doodlessd-restore-rehearsal.sh` restores the newest snapshot, loads the dump into a
-throwaway container with no published ports, queries real rows, checks the proxy database and removes everything.
+throwaway container with no published ports, queries real rows, checks the proxy database, checks every stack folder the newest snapshot lists (and fails if it
+lists none) and removes everything.
 A non-zero exit is an outage waiting to happen. Re-run it after any change to the destination, the retention or
 the PostgreSQL major version.
 
