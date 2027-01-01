@@ -189,10 +189,10 @@ index 6496e09..b47a998 100644
          id: envelope.id,
 diff --git a/packages/lib/server-only/document/erase-leftovers.test.ts b/packages/lib/server-only/document/erase-leftovers.test.ts
 new file mode 100644
-index 0000000..9447a4d
+index 0000000..80eb806
 --- /dev/null
 +++ b/packages/lib/server-only/document/erase-leftovers.test.ts
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,145 @@
 +import { prisma } from '@documenso/prisma';
 +import { seedBlankDocument } from '@documenso/prisma/seed/documents';
 +import { seedUser } from '@documenso/prisma/seed/users';
@@ -296,6 +296,40 @@ index 0000000..9447a4d
 +    expect(lines.join('\n')).not.toContain('@');
 +  });
 +
++  it('counts old deliveries that name no document, and leaves them', async () => {
++    const lines: string[] = [];
++    const count = async () =>
++      (await eraseLeftovers({ now, mode: 'dry-run', log: (line) => lines.push(line) })).webhookCallsWithoutId;
++
++    const before = await count();
++    const { user, team } = await seedUser();
++    const webhook = await prisma.webhook.create({
++      data: { webhookUrl: 'https://example.org/hook', eventTriggers: [], userId: user.id, teamId: team.id },
++    });
++    const calls = await Promise.all(
++      [old, recent].map(async (createdAt) =>
++        prisma.webhookCall.create({
++          data: {
++            status: WebhookCallStatus.SUCCESS,
++            url: webhook.webhookUrl,
++            event: WebhookTriggerEvents.DOCUMENT_CANCELLED,
++            requestBody: { payload: { title: 'no id' } },
++            responseCode: 200,
++            createdAt,
++            webhookId: webhook.id,
++          },
++        }),
++      ),
++    );
++
++    expect(await count()).toBe(before + 1);
++    expect(lines.at(-1)).toContain(`webhook_calls_without_id=${before + 1}`);
++
++    await eraseLeftovers({ now, mode: 'on', log: () => undefined });
++
++    expect(await prisma.webhookCall.count({ where: { id: { in: calls.map(({ id }) => id) } } })).toBe(2);
++  });
++
 +  it('erases what is old enough and belongs to nothing', async () => {
 +    const seeded = await seed();
 +
@@ -306,10 +340,10 @@ index 0000000..9447a4d
 +});
 diff --git a/packages/lib/server-only/document/erase-leftovers.ts b/packages/lib/server-only/document/erase-leftovers.ts
 new file mode 100644
-index 0000000..29a57e0
+index 0000000..0085d6a
 --- /dev/null
 +++ b/packages/lib/server-only/document/erase-leftovers.ts
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,73 @@
 +import { prisma } from '@documenso/prisma';
 +import { BackgroundJobStatus, Prisma } from '@prisma/client';
 +import { DateTime } from 'luxon';
@@ -345,6 +379,14 @@ index 0000000..29a57e0
 +      AND NOT EXISTS (SELECT 1 FROM "Envelope" e WHERE e."id" = w."requestBody"->'payload'->>'envelopeId')
 +  `;
 +
++  // Those without an id are never erased, and may hold names and addresses. Counted, to see whether that matters.
++  const [{ count: webhookCallsWithoutId }] = await prisma.$queryRaw<{ count: number }[]>`
++    SELECT count(*)::int AS "count"
++    FROM "WebhookCall" w
++    WHERE w."createdAt" <= ${cutoff}::timestamptz AT TIME ZONE 'UTC'
++      AND w."requestBody"->'payload'->>'envelopeId' IS NULL
++  `;
++
 +  // Settings have no date of their own, and are stored a moment before their new document. Their id says when.
 +  const orphans = await prisma.documentMeta.findMany({ where: { envelope: null }, select: { id: true } });
 +  const metaIds = orphans.map(({ id }) => id).filter((id) => isCuidBefore(id, cutoff));
@@ -366,10 +408,10 @@ index 0000000..29a57e0
 +
 +  log(
 +    `mode=${mode} cutoff=${cutoff.toISOString().slice(0, 10)} webhook_calls=${counts.webhookCalls} ` +
-+      `jobs=${counts.jobs} settings=${counts.settings}`,
++      `jobs=${counts.jobs} settings=${counts.settings} webhook_calls_without_id=${webhookCallsWithoutId}`,
 +  );
 +
-+  return counts;
++  return { ...counts, webhookCallsWithoutId };
 +};
 +
 +/** A cuid is "c", eight characters of the time it was made in base 36, and a random part. Any other id is kept. */

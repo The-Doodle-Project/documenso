@@ -203,7 +203,8 @@ The widget's own scripts are then trusted via `strict-dynamic`. Third-party styl
   so their age comes from the cuid. The admin job list and the webhook log therefore reach back 120 days once it is on.
 - `NEXT_PRIVATE_ERASE_LEFTOVERS` in `deploy/docker-compose.yml` is a third switch with the same values. It ships as `dry-run`, which logs
   counts only (`[erase-leftovers]`). Only a failure raises the alert of patch 0015.
-- Tests: three in `seal-document.test.ts`, two in `erase-leftovers.test.ts`.
+- A delivery that names no document is never erased. The same line counts the old ones (`webhook_calls_without_id`).
+- Tests: three in `seal-document.test.ts`, three in `erase-leftovers.test.ts`.
 
 ### 0019 — tokens in the app's own log
 
