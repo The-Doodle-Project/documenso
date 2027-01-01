@@ -193,6 +193,13 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0019 — tokens in the app's own log
+
+- `packages/lib/utils/redact-log-line.ts` rewrites every line of the shared pino logger (`hooks.streamWrite`) before it is
+  written. The route and name lists are those of `docker/otel/redact.mjs` (0012): change both together.
+- Not covered: plain `console.*` output, which goes to the container log as it is (the SigNoz copy is redacted).
+- `utils/logger.test.ts`: 4 tests on the real logger. Three fail without the hook.
+
 ### 0018 — consent text and e-mail addresses in logs
 
 - `/connect/*` says that the app gets full access to the team's documents and templates, including deleting them (the
