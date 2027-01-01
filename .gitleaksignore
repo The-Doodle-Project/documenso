@@ -1,0 +1,3 @@
+# Made-up token in the log redaction test of fork/patches/0019 (TDP-1533). Not a credential.
+8fe59f7bdf5639866643fc166da6e0dc92e5ae4f:fork/patches/0019-redact-tokens-in-app-log.patch:generic-api-key:15
+fork/patches/0019-redact-tokens-in-app-log.patch:generic-api-key:15
