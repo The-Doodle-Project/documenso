@@ -1,0 +1,118 @@
+diff --git a/packages/lib/utils/logger.test.ts b/packages/lib/utils/logger.test.ts
+new file mode 100644
+index 0000000..6506cc7
+--- /dev/null
++++ b/packages/lib/utils/logger.test.ts
+@@ -0,0 +1,66 @@
++import { pino } from 'pino';
++import { afterAll, describe, expect, it, vi } from 'vitest';
++
++vi.stubEnv('INTERNAL_FORCE_JSON_LOGGER', 'true');
++vi.stubEnv('NEXT_PRIVATE_LOGGER_FILE_PATH', '');
++
++const { logger } = await import('./logger');
++
++const TOKEN = 'V1StGXR8_Z5jdHi6B-myT';
++
++// Not in pino's types.
++const { streamSym } = (pino as unknown as { symbols: { streamSym: symbol } }).symbols;
++
++const written = (log: () => void) => {
++  const stream = (logger as unknown as Record<symbol, { write: (line: string) => void }>)[streamSym];
++  const lines: string[] = [];
++  const spy = vi.spyOn(stream, 'write').mockImplementation((line) => {
++    lines.push(line);
++  });
++
++  log();
++  spy.mockRestore();
++
++  return lines.join('');
++};
++
++describe('logger', () => {
++  afterAll(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it('keeps tokens in a procedure input out of the log', () => {
++    const line = written(() => logger.info({ input: { token: TOKEN, directTemplateToken: TOKEN, documentId: 7 } }));
++
++    expect(line).not.toContain(TOKEN);
++    expect(JSON.parse(line).input).toEqual({ token: ':redacted', directTemplateToken: ':redacted', documentId: 7 });
++  });
++
++  it('keeps tokens in the request path of a child logger out of the log', () => {
++    const line = written(() =>
++      logger.child({ requestPath: `/api/files/token/${TOKEN}/envelopeItem/abc` }).info(`GET /sign/${TOKEN}`),
++    );
++
++    expect(line).not.toContain(TOKEN);
++    expect(JSON.parse(line).requestPath).toBe('/api/files/token/:redacted/envelopeItem/abc');
++  });
++
++  it('keeps tokens in an error out of the log', () => {
++    const line = written(() => logger.error({ err: new Error(`bad link https://x.test/d/${TOKEN}?token=${TOKEN}`) }));
++
++    expect(line).not.toContain(TOKEN);
++    expect(() => JSON.parse(line)).not.toThrow();
++  });
++
++  it('leaves the rest of a line alone', () => {
++    const line = written(() =>
++      logger.info({ apiTokenId: 12, path: 'envelope.get', stack: '/app/packages/email/template-components/x.js' }),
++    );
++
++    expect(JSON.parse(line)).toMatchObject({
++      apiTokenId: 12,
++      path: 'envelope.get',
++      stack: '/app/packages/email/template-components/x.js',
++    });
++  });
++});
+diff --git a/packages/lib/utils/logger.ts b/packages/lib/utils/logger.ts
+index dc05966..4753237 100644
+--- a/packages/lib/utils/logger.ts
++++ b/packages/lib/utils/logger.ts
+@@ -3,6 +3,7 @@ import { pino, type TransportTargetOptions } from 'pino';
+ import type { BaseApiLog } from '../types/api-logs';
+ import { extractRequestMetadata } from '../universal/extract-request-metadata';
+ import { env } from './env';
++import { redactLogLine } from './redact-log-line';
+ 
+ const transports: TransportTargetOptions[] = [];
+ 
+@@ -28,6 +29,7 @@ if (loggingFilePath) {
+ 
+ export const logger = pino({
+   level: 'info',
++  hooks: { streamWrite: redactLogLine },
+   transport:
+     transports.length > 0
+       ? {
+diff --git a/packages/lib/utils/redact-log-line.ts b/packages/lib/utils/redact-log-line.ts
+new file mode 100644
+index 0000000..d3c9252
+--- /dev/null
++++ b/packages/lib/utils/redact-log-line.ts
+@@ -0,0 +1,20 @@
++// TDPdf fork: signing links, direct links and invites carry their secret in the URL path, and some procedures log
++// their input. Whoever holds such a token can sign as that recipient, so none may reach the container log.
++//
++// Works on the serialised line, so child bindings, inputs and error texts are all covered. The same routes and names as
++// docker/otel/redact.mjs, which does this for the telemetry store.
++const SECRET_IN_PATH =
++  /(\/(?:sign|d|token|report|reset-password|verify-email|email|invite|decline|confirmation|share|direct|qr)\/)([^\s/?#"'<>\\]{12,})/g;
++
++// A stack trace names our own folders, such as email/template-components. No token looks like that.
++const PLAIN_WORDS = /^[a-z]+(?:[-_.][a-z]+)*$/;
++
++// `token=…`, `input=…`, `"recipientToken":"…"` and `token: '…'`.
++const SECRET_BY_NAME = /((?:token|input)(?:=|\\?["']?\s*:\s*\\?["']))[^\s&"'\\]{8,}/gi;
++
++export const redactLogLine = (line: string) =>
++  line
++    .replace(SECRET_IN_PATH, (match, route: string, secret: string) =>
++      PLAIN_WORDS.test(secret) ? match : `${route}:redacted`,
++    )
++    .replace(SECRET_BY_NAME, '$1:redacted');

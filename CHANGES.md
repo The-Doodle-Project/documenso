@@ -174,3 +174,11 @@ source is upstream at the commit in `fork/pins.env` with the patches in `fork/pa
 - **Start and sealing checks** (`fork/patches/0017-deploy-and-seal-checks.patch`). Image tag `v2.23.1-tdp.6`. No migration. The server starts only when all database
   migrations of its version are applied. A new measure counts documents that are ready to be sealed for over 30 minutes. A
   background job that is given up is logged as an error. Adds tests, and corrects one that failed now and then.
+
+## 2026-12-31 — against v2.23.1 (`24f5841736c0687df0be7932a356e727812e734a`)
+
+- **Signing tokens stay out of the app's own log** (`fork/patches/0019-redact-tokens-in-app-log.patch`). Image tag `v2.23.1-tdp.8`.
+  No migration. Tokens in request paths, logged inputs and error texts are replaced before the log line is written.
+- **Double-seal leftovers** (`fork/patches/0020-double-seal-leftovers.patch`). Same image. No migration. A cancel can no longer overwrite
+  a document that was just finished, a cancelled document is never sealed, and a rejected one gets no "completed" mail. The daily erase
+  job also covers old webhook deliveries, unused document settings and finished background jobs, and ships as count only.

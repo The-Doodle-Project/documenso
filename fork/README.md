@@ -193,6 +193,26 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0020 — leftovers after the double-seal fix
+
+- `cancel-document.ts` takes the envelope lock and checks the status again, so a cancel in the same instant as the seal is refused.
+- `seal-document.handler.ts` never seals a cancelled document, and the late sweep sends no "completed" mails for a rejected one. The admin
+  re-seal refuses a cancelled document with a message.
+- `erase-leftovers.ts` runs in the daily erase job. After 120 days it takes webhook deliveries of documents and templates that are gone,
+  settings (`DocumentMeta`) that belong to nothing, and finished background jobs, whose payloads hold email addresses. Settings have no date,
+  so their age comes from the cuid. The admin job list and the webhook log therefore reach back 120 days once it is on.
+- `NEXT_PRIVATE_ERASE_LEFTOVERS` in `deploy/docker-compose.yml` is a third switch with the same values. It ships as `dry-run`, which logs
+  counts only (`[erase-leftovers]`). Only a failure raises the alert of patch 0015.
+- A delivery that names no document is never erased. The same line counts the old ones (`webhook_calls_without_id`).
+- Tests: three in `seal-document.test.ts`, three in `erase-leftovers.test.ts`.
+
+### 0019 — tokens in the app's own log
+
+- `packages/lib/utils/redact-log-line.ts` rewrites every line of the shared pino logger (`hooks.streamWrite`) before it is
+  written. The route and name lists are those of `docker/otel/redact.mjs` (0012): change both together.
+- Not covered: plain `console.*` output, which goes to the container log as it is (the SigNoz copy is redacted).
+- `utils/logger.test.ts`: 4 tests on the real logger. Three fail without the hook.
+
 ### 0018 — consent text and e-mail addresses in logs
 
 - `/connect/*` says that the app gets full access to the team's documents and templates, including deleting them (the
@@ -259,7 +279,7 @@ The widget's own scripts are then trusted via `strict-dynamic`. Third-party styl
 - Managers of a team can now hide a document that was sent to the team's own address. Before, nobody could, and it would be held forever.
 - **Rollback.** tdp.3 runs on the migrated database without errors; it only stops erasing. Leave the migration in place. What was erased comes back
   only from a dump.
-- Not covered: the settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs.
+- The settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs: see patch 0020.
 
 ### 0014 — a PDF goes with its document
 
