@@ -47,7 +47,7 @@ class Stacks(unittest.TestCase):
         for name, body in stubs.items():
             (self.root / name).write_text(body)
             (self.root / name).chmod(0o755)
-        (self.root / "backup.env").write_text("")
+        (self.root / "backup.env").write_text('PG_CONTAINERS=""\n')  # the script reads it under `set -u`
         (self.root / "snapshots.json").write_text(json.dumps([
             {"time": "2026-01-01T03:00:00Z", "paths": list(older)},
             {"time": "2026-01-02T03:00:00Z", "paths": list(paths)},
