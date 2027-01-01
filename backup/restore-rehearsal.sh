@@ -235,20 +235,43 @@ else
   bad "no Let's Encrypt certificates in the snapshot"
 fi
 
-for f in \
-  "${WORK_DIR}/home/derek/npm-stack/docker-compose.yml" \
-  "${WORK_DIR}/home/derek/docs-stack/docker-compose.yml"
-do
-  if [[ -s "$f" ]]; then ok "restored ${f#"$WORK_DIR"}"; else bad "missing ${f#"$WORK_DIR"}"; fi
-done
+# The stacks to look for are the ones the newest snapshot was given: restic records the paths the backup passed to it.
+# A list typed here once named a stack that no longer exists, and failed every week.
+STACK_ROOT="${STACK_ROOT:-/home/derek}"
+stacks="$(restic snapshots --tag doodlessd --json | python3 -c '
+import json, os, sys
+newest = max(json.load(sys.stdin), key=lambda s: s["time"])
+for p in newest["paths"]:
+    if os.path.dirname(p) == sys.argv[1] and p.endswith("-stack"):
+        print(p)
+' "$STACK_ROOT")" || stacks=""
 
-# The Documenso stack only exists after the cutover; report it, do not fail on
-# it, so this rehearsal is useful before the cutover as well as after.
-if [[ -s "${WORK_DIR}/home/derek/documenso-stack/docker-compose.yml" ]]; then
-  ok "restored /home/derek/documenso-stack/docker-compose.yml"
-else
-  log "note: no documenso-stack in the snapshot (expected before cutover)"
-fi
+[[ -n "$stacks" ]] || bad "the newest snapshot lists no stack folder under ${STACK_ROOT}"
+
+while IFS= read -r stack; do
+  [[ -n "$stack" ]] || continue
+  restored="${WORK_DIR}${stack}"
+  wanted=0
+  missing=""
+  # Every compose file the folder has on this host has to be in the restore.
+  for live in "$stack"/docker-compose*.yml "$stack"/docker-compose*.yaml "$stack"/compose*.yml "$stack"/compose*.yaml; do
+    name="${live##*/}"
+    # The backup leaves *.bak-* copies out.
+    [[ -f "$live" && "$name" != *.bak-* ]] || continue
+    wanted=$((wanted+1))
+    [[ -s "${restored}/${name}" ]] || missing="${missing} ${name}"
+  done
+  if [[ -n "$missing" ]]; then
+    bad "missing from ${stack}:${missing}"
+  elif [[ "$wanted" -gt 0 ]]; then
+    ok "restored ${stack} (${wanted} compose file(s))"
+  # No compose file to compare with (none in this stack, or a rehearsal on another host).
+  elif [[ -d "$restored" && -n "$(find "$restored" -type f -print -quit)" ]]; then
+    ok "restored ${stack}"
+  else
+    bad "nothing restored from ${stack}"
+  fi
+done <<< "$stacks"
 
 # ---------------------------------------------------------------------------
 printf '\n===== rehearsal: %d passed, %d failed =====\n' "$PASS" "$FAIL"
