@@ -179,3 +179,6 @@ source is upstream at the commit in `fork/pins.env` with the patches in `fork/pa
 
 - **Signing tokens stay out of the app's own log** (`fork/patches/0019-redact-tokens-in-app-log.patch`). Image tag `v2.23.1-tdp.8`.
   No migration. Tokens in request paths, logged inputs and error texts are replaced before the log line is written.
+- **Double-seal leftovers** (`fork/patches/0020-double-seal-leftovers.patch`). Same image. No migration. A cancel can no longer overwrite
+  a document that was just finished, a cancelled document is never sealed, and a rejected one gets no "completed" mail. The daily erase
+  job also covers old webhook deliveries, unused document settings and finished background jobs, and ships as count only.

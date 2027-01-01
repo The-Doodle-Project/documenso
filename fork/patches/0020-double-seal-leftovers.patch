@@ -1,0 +1,405 @@
+diff --git a/packages/lib/constants/retention.ts b/packages/lib/constants/retention.ts
+index 3588b9d..928fc68 100644
+--- a/packages/lib/constants/retention.ts
++++ b/packages/lib/constants/retention.ts
+@@ -17,3 +17,5 @@ const toEraseMode = (value: string | undefined): EraseMode => (value === 'on' ||
+ export const getEraseDeletedMode = () => toEraseMode(env('NEXT_PRIVATE_ERASE_DELETED_DOCUMENTS'));
+ 
+ export const getEraseUnusedUploadsMode = () => toEraseMode(env('NEXT_PRIVATE_ERASE_UNUSED_UPLOADS'));
++
++export const getEraseLeftoversMode = () => toEraseMode(env('NEXT_PRIVATE_ERASE_LEFTOVERS'));
+diff --git a/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts b/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
+index e82cdbf..96e736e 100644
+--- a/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
++++ b/packages/lib/jobs/definitions/internal/erase-deleted-documents.handler.ts
+@@ -1,5 +1,6 @@
+-import { getEraseDeletedMode, getEraseUnusedUploadsMode } from '../../../constants/retention';
++import { getEraseDeletedMode, getEraseLeftoversMode, getEraseUnusedUploadsMode } from '../../../constants/retention';
+ import { eraseDeletedDocuments } from '../../../server-only/document/erase-deleted-documents';
++import { eraseLeftovers } from '../../../server-only/document/erase-leftovers';
+ import { eraseUnusedUploads } from '../../../server-only/document-data/erase-unused-uploads';
+ import type { JobRunIO } from '../../client/_internal/job';
+ import { ERASE_COMPLETE_TASK, type TEraseDeletedDocumentsJobDefinition } from './erase-deleted-documents';
+@@ -10,10 +11,11 @@ const MAX_UPLOADS_PER_RUN = 50;
+ export const run = async ({ io }: { payload: TEraseDeletedDocumentsJobDefinition; io: JobRunIO }) => {
+   const areDocumentsDone = await runDocuments(io);
+   const areUploadsDone = await runUploads(io);
++  const areLeftoversDone = await runLeftovers(io);
+ 
+   // Failing the job would make the runner try again at once, each time with the next batch, past the limit. So the job
+   // succeeds, and the alert reads this task instead. Failed documents are tried again tomorrow.
+-  if (areDocumentsDone && areUploadsDone) {
++  if (areDocumentsDone && areUploadsDone && areLeftoversDone) {
+     // eslint-disable-next-line @typescript-eslint/require-await
+     await io.runTask(ERASE_COMPLETE_TASK, async () => null);
+   }
+@@ -62,3 +64,24 @@ const runUploads = async (io: JobRunIO) => {
+     return false;
+   }
+ };
++
++/** Its own switch too. Only a failure leaves the run incomplete: old jobs are always there, so a dry run never is. */
++const runLeftovers = async (io: JobRunIO) => {
++  const mode = getEraseLeftoversMode();
++
++  if (mode === 'off') {
++    io.logger.info('[erase-leftovers] mode=off');
++    return true;
++  }
++
++  try {
++    await eraseLeftovers({ now: new Date(), mode, log: (line) => io.logger.info(`[erase-leftovers] ${line}`) });
++
++    return true;
++  } catch (err) {
++    // Not thrown, for the reason above.
++    io.logger.error(`[erase-leftovers] failed: ${err instanceof Error ? err.name : 'unknown error'}`);
++
++    return false;
++  }
++};
+diff --git a/packages/lib/jobs/definitions/internal/seal-document.handler.ts b/packages/lib/jobs/definitions/internal/seal-document.handler.ts
+index 02dc94d..b55a0bf 100644
+--- a/packages/lib/jobs/definitions/internal/seal-document.handler.ts
++++ b/packages/lib/jobs/definitions/internal/seal-document.handler.ts
+@@ -81,7 +81,10 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+       },
+     });
+ 
+-    if (isDocumentCompleted(envelope.status) && (!isResealing || onlyIfPending)) {
++    // A cancelled document is never sealed, also not when an admin asks for it.
++    const isCancelled = envelope.status === DocumentStatus.CANCELLED;
++
++    if (isCancelled || (isDocumentCompleted(envelope.status) && (!isResealing || onlyIfPending))) {
+       return {
+         envelopeId: envelope.id,
+         // It was pending when this job was queued. Whether to send the mails depends on that.
+@@ -398,7 +401,7 @@ export const run = async ({ payload, io }: { payload: TSealDocumentJobDefinition
+ 
+   let shouldSendCompletedEmail = sendEmail && !isResealing && !isRejected;
+ 
+-  if (isResealing && !isDocumentCompleted(envelopeStatus)) {
++  if (isResealing && !isRejected && !isDocumentCompleted(envelopeStatus)) {
+     shouldSendCompletedEmail = sendEmail;
+   }
+ 
+diff --git a/packages/lib/jobs/definitions/internal/seal-document.test.ts b/packages/lib/jobs/definitions/internal/seal-document.test.ts
+index d35ac25..af05be3 100644
+--- a/packages/lib/jobs/definitions/internal/seal-document.test.ts
++++ b/packages/lib/jobs/definitions/internal/seal-document.test.ts
+@@ -6,6 +6,7 @@ import { PDF } from '@libpdf/core';
+ import { DocumentStatus, SigningStatus, WebhookTriggerEvents } from '@prisma/client';
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ 
++import { cancelDocument } from '../../../server-only/document/cancel-document';
+ import { completeDocumentWithToken } from '../../../server-only/document/complete-document-with-token';
+ import { rejectDocumentWithToken } from '../../../server-only/document/reject-document-with-token';
+ import { triggerWebhook } from '../../../server-only/webhooks/trigger/trigger-webhook';
+@@ -269,6 +270,63 @@ describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('a document is sealed on
+     expect(triggerWebhook).not.toHaveBeenCalled();
+   }, 60_000);
+ 
++  it('and the sweep mails nobody "completed" for a rejected document', async () => {
++    const { envelope, recipients, documentId } = await seed(['first@example.org']);
++    await rejectDocumentWithToken({
++      token: recipients[0].token,
++      id: { type: 'envelopeId', id: envelope.id },
++      reason: 'no',
++    });
++    vi.mocked(triggerWebhook).mockReset();
++    vi.mocked(jobs.triggerJob).mockReset();
++    vi.stubGlobal('fetch', async (url: string) => new Response(await readFile(`public${new URL(url).pathname}`)));
++
++    await runJob({ documentId, isResealing: true, onlyIfPending: true });
++
++    await expectSealedOnce(envelope.id, DocumentStatus.REJECTED, WebhookTriggerEvents.DOCUMENT_REJECTED);
++  }, 60_000);
++
++  it('and an admin re-seal does not finish a cancelled document that everybody signed', async () => {
++    const { envelope, documentId } = await seedSigned();
++    await prisma.envelope.update({ where: { id: envelope.id }, data: { status: DocumentStatus.CANCELLED } });
++
++    await runJob({ documentId, isResealing: true });
++
++    expect((await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status).toBe(
++      DocumentStatus.CANCELLED,
++    );
++    expect(jobs.triggerJob).not.toHaveBeenCalled();
++    expect(triggerWebhook).not.toHaveBeenCalled();
++  }, 60_000);
++
++  it('and a cancel in the same instant as the seal does not cancel the finished document', async () => {
++    const { envelope } = await seedSigned();
++    let cancel: Promise<unknown> | undefined;
++
++    await prisma.$transaction(async (tx) => {
++      await tx.$queryRaw`SELECT "id" FROM "Envelope" WHERE "id" = ${envelope.id} FOR NO KEY UPDATE`;
++      cancel = cancelDocument({
++        id: { type: 'envelopeId', id: envelope.id },
++        userId: envelope.userId,
++        teamId: envelope.teamId,
++        requestMetadata: { requestMetadata: {}, source: 'app', auth: null } as never,
++      }).then(
++        () => 'cancelled',
++        () => 'refused',
++      );
++      // Long enough for the cancel to read "pending" and reach its own write.
++      await new Promise((resolve) => setTimeout(resolve, 1000));
++      await tx.envelope.update({ where: { id: envelope.id }, data: { status: DocumentStatus.COMPLETED } });
++    });
++
++    expect(await cancel).toBe('refused');
++    expect((await prisma.envelope.findUniqueOrThrow({ where: { id: envelope.id } })).status).toBe(
++      DocumentStatus.COMPLETED,
++    );
++    expect(jobs.triggerJob).not.toHaveBeenCalled();
++    expect(triggerWebhook).not.toHaveBeenCalled();
++  }, 60_000);
++
+   it('and a failed seal leaves no PDF behind', async () => {
+     const { envelope, documentId } = await seedSigned();
+     const initialData = await makeOriginalUnique(envelope.id);
+diff --git a/packages/lib/server-only/document/cancel-document.ts b/packages/lib/server-only/document/cancel-document.ts
+index 6496e09..b47a998 100644
+--- a/packages/lib/server-only/document/cancel-document.ts
++++ b/packages/lib/server-only/document/cancel-document.ts
+@@ -11,6 +11,7 @@ import type { EnvelopeIdOptions } from '../../utils/envelope';
+ import { mapSecondaryIdToDocumentId } from '../../utils/envelope';
+ import { isMemberManagerOrAbove } from '../../utils/teams';
+ import { getEnvelopeWhereInput } from '../envelope/get-envelope-by-id';
++import { lockEnvelope } from '../envelope/lock-envelope';
+ import { getMemberRoles } from '../team/get-member-roles';
+ import { triggerWebhook } from '../webhooks/trigger/trigger-webhook';
+ 
+@@ -75,6 +76,15 @@ export const cancelDocument = async ({ id, userId, teamId, reason, requestMetada
+   }
+ 
+   const updatedEnvelope = await prisma.$transaction(async (tx) => {
++    // The status read above may be old: the document can have been sealed since.
++    const { status } = await lockEnvelope(tx, envelope.id);
++
++    if (status !== DocumentStatus.PENDING) {
++      throw new AppError(AppErrorCode.INVALID_REQUEST, {
++        message: 'Only pending documents can be cancelled',
++      });
++    }
++
+     const updated = await tx.envelope.update({
+       where: {
+         id: envelope.id,
+diff --git a/packages/lib/server-only/document/erase-leftovers.test.ts b/packages/lib/server-only/document/erase-leftovers.test.ts
+new file mode 100644
+index 0000000..9447a4d
+--- /dev/null
++++ b/packages/lib/server-only/document/erase-leftovers.test.ts
+@@ -0,0 +1,111 @@
++import { prisma } from '@documenso/prisma';
++import { seedBlankDocument } from '@documenso/prisma/seed/documents';
++import { seedUser } from '@documenso/prisma/seed/users';
++import { BackgroundJobStatus, WebhookCallStatus, WebhookTriggerEvents } from '@prisma/client';
++import { DateTime } from 'luxon';
++import { describe, expect, it } from 'vitest';
++
++import { eraseLeftovers } from './erase-leftovers';
++
++/**
++ * TDPdf fork, patch 0020. Needs a throwaway migrated Postgres in NEXT_PRIVATE_DATABASE_URL, so it only runs with
++ * RUN_DATABASE_TESTS=1. Never point it at real data.
++ */
++describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')('what deleted documents and old jobs leave behind', () => {
++  const now = new Date();
++  const old = DateTime.fromJSDate(now).minus({ days: 121 }).toJSDate();
++  const recent = DateTime.fromJSDate(now).minus({ days: 119 }).toJSDate();
++
++  // A cuid starts with "c" and then the time it was made, in base 36.
++  const cuidAt = (date: Date) =>
++    `c${date.getTime().toString(36)}${Math.random().toString(36).slice(2, 10).padEnd(16, '0')}`;
++
++  const seed = async () => {
++    const { user, team } = await seedUser();
++    const envelope = await seedBlankDocument(user, team.id);
++    const webhook = await prisma.webhook.create({
++      data: { webhookUrl: 'https://example.org/hook', eventTriggers: [], userId: user.id, teamId: team.id },
++    });
++
++    const call = async (envelopeId: string, createdAt: Date) =>
++      prisma.webhookCall.create({
++        data: {
++          status: WebhookCallStatus.SUCCESS,
++          url: webhook.webhookUrl,
++          event: WebhookTriggerEvents.DOCUMENT_CANCELLED,
++          requestBody: { payload: { envelopeId } },
++          responseCode: 200,
++          createdAt,
++          webhookId: webhook.id,
++        },
++      });
++
++    const job = async (status: BackgroundJobStatus, submittedAt: Date) =>
++      prisma.backgroundJob.create({
++        data: {
++          jobId: 'send.document.deleted.emails',
++          name: 'test',
++          version: '1',
++          status,
++          submittedAt,
++          payload: { recipients: [{ email: 'signer@example.org' }] },
++        },
++      });
++
++    const meta = async (createdAt: Date) => prisma.documentMeta.create({ data: { id: cuidAt(createdAt) } });
++
++    // The meta of a document that is still there, however old.
++    const keptMeta = await meta(old);
++    await prisma.envelope.update({ where: { id: envelope.id }, data: { documentMetaId: keptMeta.id } });
++
++    return {
++      due: {
++        call: await call('envelope_gone', old),
++        completed: await job(BackgroundJobStatus.COMPLETED, old),
++        failed: await job(BackgroundJobStatus.FAILED, old),
++        meta: await meta(old),
++      },
++      kept: {
++        recentCall: await call('envelope_gone', recent),
++        liveCall: await call(envelope.id, old),
++        recentJob: await job(BackgroundJobStatus.COMPLETED, recent),
++        waitingJob: await job(BackgroundJobStatus.PENDING, old),
++        runningJob: await job(BackgroundJobStatus.PROCESSING, old),
++        recentMeta: await meta(recent),
++        keptMeta,
++      },
++    };
++  };
++
++  const left = async ({ due, kept }: Awaited<ReturnType<typeof seed>>) => ({
++    due:
++      (await prisma.webhookCall.count({ where: { id: due.call.id } })) +
++      (await prisma.backgroundJob.count({ where: { id: { in: [due.completed.id, due.failed.id] } } })) +
++      (await prisma.documentMeta.count({ where: { id: due.meta.id } })),
++    kept:
++      (await prisma.webhookCall.count({ where: { id: { in: [kept.recentCall.id, kept.liveCall.id] } } })) +
++      (await prisma.backgroundJob.count({
++        where: { id: { in: [kept.recentJob.id, kept.waitingJob.id, kept.runningJob.id] } },
++      })) +
++      (await prisma.documentMeta.count({ where: { id: { in: [kept.recentMeta.id, kept.keptMeta.id] } } })),
++  });
++
++  it('only counts in a dry run', async () => {
++    const seeded = await seed();
++    const lines: string[] = [];
++
++    await eraseLeftovers({ now, mode: 'dry-run', log: (line) => lines.push(line) });
++
++    expect(await left(seeded)).toEqual({ due: 4, kept: 7 });
++    expect(lines.join('\n')).toContain('mode=dry-run');
++    expect(lines.join('\n')).not.toContain('@');
++  });
++
++  it('erases what is old enough and belongs to nothing', async () => {
++    const seeded = await seed();
++
++    await eraseLeftovers({ now, mode: 'on', log: () => undefined });
++
++    expect(await left(seeded)).toEqual({ due: 0, kept: 7 });
++  });
++});
+diff --git a/packages/lib/server-only/document/erase-leftovers.ts b/packages/lib/server-only/document/erase-leftovers.ts
+new file mode 100644
+index 0000000..29a57e0
+--- /dev/null
++++ b/packages/lib/server-only/document/erase-leftovers.ts
+@@ -0,0 +1,65 @@
++import { prisma } from '@documenso/prisma';
++import { BackgroundJobStatus, Prisma } from '@prisma/client';
++import { DateTime } from 'luxon';
++
++import { ERASE_DELETED_AFTER_DAYS, type EraseMode } from '../../constants/retention';
++
++export type EraseLeftoversOptions = {
++  now: Date;
++  mode: Exclude<EraseMode, 'off'>;
++  /** Gets dates and counts only. */
++  log: (line: string) => void;
++};
++
++/**
++ * TDPdf fork, patch 0020. Erasing a draft or pending document takes its rows, but not everything that held a copy of
++ * it: its settings, the webhook deliveries (title, recipients, signing links) and the background jobs, whose payloads
++ * hold email addresses. Each is erased once it is as old as a deleted document has to be.
++ */
++export const eraseLeftovers = async ({ now, mode, log }: EraseLeftoversOptions) => {
++  const cutoff = DateTime.fromJSDate(now).minus({ days: ERASE_DELETED_AFTER_DAYS }).toJSDate();
++
++  // Finished ones only: a job that waits or runs still needs its payload.
++  const jobs = {
++    status: { in: [BackgroundJobStatus.COMPLETED, BackgroundJobStatus.FAILED] },
++    submittedAt: { lte: cutoff },
++  };
++
++  // Deliveries for a document or template that is gone. One without an id in it is left alone.
++  const calls = Prisma.sql`
++    FROM "WebhookCall" w
++    WHERE w."createdAt" <= ${cutoff}::timestamptz AT TIME ZONE 'UTC'
++      AND w."requestBody"->'payload'->>'envelopeId' IS NOT NULL
++      AND NOT EXISTS (SELECT 1 FROM "Envelope" e WHERE e."id" = w."requestBody"->'payload'->>'envelopeId')
++  `;
++
++  // Settings have no date of their own, and are stored a moment before their new document. Their id says when.
++  const orphans = await prisma.documentMeta.findMany({ where: { envelope: null }, select: { id: true } });
++  const metaIds = orphans.map(({ id }) => id).filter((id) => isCuidBefore(id, cutoff));
++  const metas = { id: { in: metaIds }, envelope: null };
++
++  const counts =
++    mode === 'on'
++      ? {
++          webhookCalls: await prisma.$executeRaw`DELETE ${calls}`,
++          jobs: (await prisma.backgroundJob.deleteMany({ where: jobs })).count,
++          settings: (await prisma.documentMeta.deleteMany({ where: metas })).count,
++        }
++      : {
++          webhookCalls: (await prisma.$queryRaw<{ count: number }[]>`SELECT count(*)::int AS "count" ${calls}`)[0]
++            .count,
++          jobs: await prisma.backgroundJob.count({ where: jobs }),
++          settings: await prisma.documentMeta.count({ where: metas }),
++        };
++
++  log(
++    `mode=${mode} cutoff=${cutoff.toISOString().slice(0, 10)} webhook_calls=${counts.webhookCalls} ` +
++      `jobs=${counts.jobs} settings=${counts.settings}`,
++  );
++
++  return counts;
++};
++
++/** A cuid is "c", eight characters of the time it was made in base 36, and a random part. Any other id is kept. */
++const isCuidBefore = (id: string, date: Date) =>
++  /^c[0-9a-z]{24}$/.test(id) && Number.parseInt(id.slice(1, 9), 36) <= date.getTime();
+diff --git a/packages/trpc/server/admin-router/reseal-document.ts b/packages/trpc/server/admin-router/reseal-document.ts
+index ac94bc4..572970e 100644
+--- a/packages/trpc/server/admin-router/reseal-document.ts
++++ b/packages/trpc/server/admin-router/reseal-document.ts
+@@ -1,8 +1,9 @@
++import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
+ import { jobs } from '@documenso/lib/jobs/client';
+ import { unsafeGetEntireEnvelope } from '@documenso/lib/server-only/admin/get-entire-document';
+ import { isDocumentCompleted } from '@documenso/lib/utils/document';
+ import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
+-import { EnvelopeType } from '@prisma/client';
++import { DocumentStatus, EnvelopeType } from '@prisma/client';
+ 
+ import { adminProcedure } from '../trpc';
+ import { ZResealDocumentRequestSchema, ZResealDocumentResponseSchema } from './reseal-document.types';
+@@ -27,6 +28,12 @@ export const resealDocumentRoute = adminProcedure
+       type: EnvelopeType.DOCUMENT,
+     });
+ 
++    if (envelope.status === DocumentStatus.CANCELLED) {
++      throw new AppError(AppErrorCode.INVALID_REQUEST, {
++        message: 'A cancelled document cannot be sealed',
++      });
++    }
++
+     const isResealing = isDocumentCompleted(envelope.status);
+ 
+     await jobs.triggerJob({

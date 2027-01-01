@@ -193,6 +193,18 @@ per-request CSP nonce; `script-src` is `'nonce-…' 'strict-dynamic'`, so a bare
 The widget's own scripts are then trusted via `strict-dynamic`. Third-party styles are not: see
 `style-src-elem` in `apps/remix/server/security-headers.ts` if the widget renders unstyled.
 
+### 0020 — leftovers after the double-seal fix
+
+- `cancel-document.ts` takes the envelope lock and checks the status again, so a cancel in the same instant as the seal is refused.
+- `seal-document.handler.ts` never seals a cancelled document, and the late sweep sends no "completed" mails for a rejected one. The admin
+  re-seal refuses a cancelled document with a message.
+- `erase-leftovers.ts` runs in the daily erase job. After 120 days it takes webhook deliveries of documents and templates that are gone,
+  settings (`DocumentMeta`) that belong to nothing, and finished background jobs, whose payloads hold email addresses. Settings have no date,
+  so their age comes from the cuid. The admin job list and the webhook log therefore reach back 120 days once it is on.
+- `NEXT_PRIVATE_ERASE_LEFTOVERS` in `deploy/docker-compose.yml` is a third switch with the same values. It ships as `dry-run`, which logs
+  counts only (`[erase-leftovers]`). Only a failure raises the alert of patch 0015.
+- Tests: three in `seal-document.test.ts`, two in `erase-leftovers.test.ts`.
+
 ### 0019 — tokens in the app's own log
 
 - `packages/lib/utils/redact-log-line.ts` rewrites every line of the shared pino logger (`hooks.streamWrite`) before it is
@@ -266,7 +278,7 @@ The widget's own scripts are then trusted via `strict-dynamic`. Third-party styl
 - Managers of a team can now hide a document that was sent to the team's own address. Before, nobody could, and it would be held forever.
 - **Rollback.** tdp.3 runs on the migrated database without errors; it only stops erasing. Leave the migration in place. What was erased comes back
   only from a dump.
-- Not covered: the settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs.
+- The settings (`DocumentMeta`) and webhook copies of drafts and pending documents deleted outright, and email addresses in old background jobs: see patch 0020.
 
 ### 0014 — a PDF goes with its document
 

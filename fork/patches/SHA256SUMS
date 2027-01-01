@@ -18,3 +18,4 @@ c771cc8327d0cfa16f3fd4efc5fe64c7981e50fb840a6bd39f68805bf69ce7a5  0012-security-
 0bfcf81fd4a53f4d40bf53601c37da371d7cdb8bbfd2176d498a4909c60051a8  0017-deploy-and-seal-checks.patch
 ad3bb1190153f4beea10ebfc6baa1f46ce9517c85a29385f64a49163a68778d7  0018-consent-text-and-log-addresses.patch
 3fc15ffd8356dbda8b9cb3fb417f35f4caedbc141c94eb8517f3766851e2d7cb  0019-redact-tokens-in-app-log.patch
+a0e80db303fa1142ede4bc9e30a47f16b1785f8e8829f30d85594201ee3d15a4  0020-double-seal-leftovers.patch
