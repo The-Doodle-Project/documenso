@@ -4,5 +4,5 @@
 # image of docker-compose.azure-kv.yml, so the overlay stays untouched.
 services:
   documenso:
-    image: doodlemanage.tail890bc.ts.net:5004/fleet/documenso:v2.23.1-tdp.7@sha256:940c010c4510e5c67d2997c9c5d5bc58d7452f0b528d2c183d8295a85e76abb8
+    image: doodlemanage.tail890bc.ts.net:5004/fleet/documenso:v2.23.1-tdp.8@sha256:560c6ca1560a09827c274c9d683ed83b1a87cd77e4852e5db9a08d434cae0e59
     pull_policy: missing
